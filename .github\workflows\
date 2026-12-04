@@ -1,0 +1,24 @@
+name: Personel API Windows
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'PersonelApi/**'
+      - '.github/workflows/personel-api.yml'
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Windows hizmetini derle
+        run: dotnet publish PersonelApi/PersonelApi.csproj -c Release -r win-x64 --self-contained true -o publish
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PersonelApi-win-x64
+          path: publish/
+          if-no-files-found: error
