@@ -58,7 +58,11 @@ app.Use(async (context, next) =>
     }
     catch (Exception error) when (!context.Response.HasStarted && !context.RequestAborted.IsCancellationRequested)
     {
-        app.Logger.LogError("API isteği işlenemedi ({ExceptionType}).", error.GetType().Name);
+        if (error is SqlException sql)
+            app.Logger.LogError("API SQL isteği işlenemedi. Yol: {Path}, SQL hata numarası: {Number}, durum: {State}.",
+                context.Request.Path, sql.Number, sql.State);
+        else
+            app.Logger.LogError("API isteği işlenemedi ({ExceptionType}).", error.GetType().Name);
         await Results.Json(new { error = "İşlem tamamlanamadı. SQL bağlantısını ve hizmet kayıtlarını kontrol edin." },
             statusCode: 503).ExecuteAsync(context);
     }

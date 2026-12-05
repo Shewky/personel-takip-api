@@ -201,7 +201,23 @@ async function adminScanners(){
             if(pageId===id)await adminScanners();
         },!account.enabled));
     }
-}async function employees(){const id=page("Personel listesi",admin);const rows=await api("/admin/employees");if(pageId!==id)return;if(!rows.length)paragraph("Henüz personel kaydı yok.");for(const r of rows){const c=card(r.fullName,r.employeeNumber);c.append(command("Çalışma ve İzin",()=>report(r.id,today()),true));}}
+}
+async function employees(){
+    const id=page("Personel listesi",admin),rows=await api("/admin/employees");
+    if(pageId!==id)return;
+    if(!rows.length)paragraph("Henüz personel kaydı yok.");
+    for(const person of rows){
+        const role={ADMIN:"Yönetici",PERSONEL:"Personel"}[person.role]||"Hesap yok";
+        let details="Personel no "+person.employeeNumber+" · "+role;
+        if(person.pendingLeaveCount>0){
+            details+="\nİzin onayı bekliyor · "+person.pendingLeaveCount+" talep";
+            if(person.pendingAnnualLeaveCount)details+=" · "+person.pendingAnnualLeaveCount+" yıllık izin";
+        }
+        const c=card(person.fullName,details);
+        c.append(command("Çalışma ve İzin Raporu",()=>report(person.id,today()),true));
+        if(person.firstPendingLeaveDate)c.append(command("Bekleyen İzne Git",()=>report(person.id,person.firstPendingLeaveDate)));
+    }
+}
 function employee(){
     page("Kullanıcı oluştur",admin);
     const f=form([["Personel numarası","employeeNumber"],["Ad soyad","fullName"],["İşe giriş tarihi","hireDate","date",today()],
@@ -253,6 +269,31 @@ function leaveRange(first,last){
     if(days<1||days>99999)throw new Error("Başlangıç ve bitiş tarihlerini kontrol edin.");
     return {startDate:start.iso,endDate:end.iso,days};
 }
+function performancePie(holder,title,rows,metric,leaderLabel){
+    const slices=rows.filter(row=>row[metric]>0).sort((a,b)=>b[metric]-a[metric]);
+    const total=slices.reduce((sum,row)=>sum+row[metric],0);
+    const section=card(title,total?"":"Bu dönem için süre kaydı yok.",holder);
+    if(!total)return;
+    const canvas=el("canvas",undefined,"performance-pie");
+    canvas.width=canvas.height=250;canvas.setAttribute("aria-hidden","true");
+    section.append(canvas);
+    const ctx=canvas.getContext("2d"), legend=el("ul",undefined,"pie-legend");
+    const first=slices[0], tied=slices.filter(row=>row[metric]===first[metric]).length;
+    section.append(el("p",leaderLabel+" · "+first.fullName+(tied>1?" ve aynı süreye sahip "+(tied-1)+" çalışan":"")+" · "+duration(first[metric])));
+    let start=-Math.PI/2;
+    const percent=new Intl.NumberFormat("tr-TR",{style:"percent",maximumFractionDigits:1});
+    for(const row of slices){
+        const share=row[metric]/total,end=start+share*2*Math.PI;
+        const color="hsl("+((row.id*137.508)%360)+",65%,39%)";
+        ctx.beginPath();ctx.moveTo(125,125);ctx.arc(125,125,117,start,end);ctx.closePath();ctx.fillStyle=color;ctx.fill();
+        start=end;
+        const item=el("li"), marker=el("span",undefined,"pie-swatch");
+        marker.style.backgroundColor=color;
+        item.append(marker,document.createTextNode(row.fullName+" · "+duration(row[metric])+" · "+percent.format(share)));
+        legend.append(item);
+    }
+    section.append(legend);
+}
 async function performance(date){
     const id=page("Performans Raporları",admin);
     const filters=el("form");app.append(filters);
@@ -266,6 +307,23 @@ async function performance(date){
     card("Aylık Ekip Özeti",people.filter(p=>p.workedDays>0).length+" / "+people.length+" çalışan mesai yaptı"+
         "\nNet çalışma "+duration(net)+" · Mola "+duration(breaks)+" · Açık mesai "+open);
     paragraph("Yeşil net çalışma süresini, turuncu mola süresini gösterir. Sürelere tamamlanan mesailer dahildir.");
+    performancePie(app,"Aylık Toplam Net Çalışma Payı",people,"netSeconds","En çok net çalışan");
+    const dailyForm=el("form"),daily=el("div");
+    const current=today();
+    const dayPicker=input(dailyForm,"Günlük Grafik Tarihi","chartDate","date",
+        current>=result.start&&current<=result.end?current:result.start);
+    dayPicker.min=result.start; dayPicker.max=result.end;
+    dailyForm.onsubmit=event=>event.preventDefault();
+    app.append(dailyForm,daily);
+    function drawDay(){
+        if(!dayPicker.validity.valid||!dayPicker.value)return;
+        daily.replaceChildren();
+        const chosen=days.find(day=>day.date===dayPicker.value), list=chosen?.breakdown||[];
+        performancePie(daily,"Günlük Net Çalışma Payı",list,"netSeconds","En çok net çalışan");
+        performancePie(daily,"Günlük Mola Payı",list,"breakSeconds","En çok mola yapan");
+    }
+    dayPicker.onchange=drawDay;
+    drawDay();
     function chart(title,rows,label,details){
         app.append(el("h2",title));
         const max=rows.reduce((value,row)=>Math.max(value,row.netSeconds+row.breakSeconds),1);
@@ -384,6 +442,14 @@ function leave(employeeId,date){
         catch{total.textContent="Geçerli bir tarih aralığı girin.";}
     };
     f.elements.startDate.oninput=f.elements.endDate.oninput=refresh;
+    for(const [name,label] of [["startDate","Başlangıç Takvimi"],["endDate","Bitiş Takvimi"]]){
+        const field=f.elements[name], chooser=el("input");
+        chooser.type="date";chooser.value=date;
+        chooser.setAttribute("aria-label",label);
+        chooser.onchange=()=>{if(chooser.value){field.value=displayDate(chooser.value);refresh();}};
+        field.insertAdjacentElement("afterend",chooser);
+        field.addEventListener("input",()=>{try{chooser.value=leaveDate(field.value).iso;}catch{chooser.value="";}});
+    }
     if(manage){
         const line=el("label"), check=el("input");check.type="checkbox";check.name="deductAnnual";
         line.append(check,document.createTextNode(" Yıllık izin bakiyesinden düş"));

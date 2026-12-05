@@ -148,8 +148,14 @@ sealed class SqlStore(IConfiguration configuration)
     {
         await using var db = await Open(ct);
         await using var cmd = Command(db, """
-            SELECT p.PersonelId, p.PersonelNo, p.AdSoyad, p.IseGirisTarihi, p.Aktif, k.KullaniciAdi
+            SELECT p.PersonelId, p.PersonelNo, p.AdSoyad, p.IseGirisTarihi, p.Aktif, k.KullaniciAdi, k.Rol,
+                   pending.Total, pending.Annual, pending.FirstDate
             FROM personel.Personel p LEFT JOIN personel.Kullanici k ON k.PersonelId = p.PersonelId
+            OUTER APPLY (
+                SELECT COUNT(*) AS Total, COUNT(CASE WHEN i.IzinTuru = 'YILLIK' THEN 1 END) AS Annual,
+                       MIN(i.BaslangicTarihi) AS FirstDate
+                FROM personel.Izin i WHERE i.PersonelId = p.PersonelId AND i.Durum = 'BEKLIYOR'
+            ) pending
             ORDER BY p.AdSoyad, p.PersonelId;
             """);
         await using var reader = await cmd.ExecuteReaderAsync(ct);
@@ -157,7 +163,9 @@ sealed class SqlStore(IConfiguration configuration)
         while (await reader.ReadAsync(ct))
             list.Add(new EmployeeRow(reader.GetInt32(0), reader.GetString(1), reader.GetString(2),
                 DateOnly.FromDateTime(reader.GetDateTime(3)), reader.GetBoolean(4),
-                reader.IsDBNull(5) ? null : reader.GetString(5)));
+                reader.IsDBNull(5) ? null : reader.GetString(5), reader.IsDBNull(6) ? null : reader.GetString(6),
+                reader.GetInt32(7), reader.GetInt32(8),
+                reader.IsDBNull(9) ? null : DateOnly.FromDateTime(reader.GetDateTime(9))));
         return list;
     }
 
@@ -202,7 +210,7 @@ sealed class SqlStore(IConfiguration configuration)
     {
         await using var db = await Open(ct);
         await using var cmd = Command(db, """
-            SELECT k.KullaniciId, k.KullaniciAdi, COALESCE(p.AdSoyad, k.KullaniciAdi),
+            SELECT k.KullaniciId, k.KullaniciAdi, p.AdSoyad,
                    CAST(CASE WHEN d.Aktif = 1 THEN 1 ELSE 0 END AS bit)
             FROM personel.Kullanici k
             LEFT JOIN personel.Personel p ON k.PersonelId = p.PersonelId
@@ -214,7 +222,7 @@ sealed class SqlStore(IConfiguration configuration)
         await using var row = await cmd.ExecuteReaderAsync(ct);
         var list = new List<AdminScanner>();
         while (await row.ReadAsync(ct))
-            list.Add(new AdminScanner(row.GetInt32(0), row.GetString(1), row.GetString(2), row.GetBoolean(3)));
+            list.Add(new AdminScanner(row.GetInt32(0), row.GetString(1), row.IsDBNull(2) ? row.GetString(1) : row.GetString(2), row.GetBoolean(3)));
         return list;
     }
 
@@ -358,6 +366,7 @@ sealed class SqlStore(IConfiguration configuration)
                 shift.Breaks.Add(new Break(reader.GetInt64(4), ReadUtc(reader, 5), ReadOptionalUtc(reader, 6)));
         }
         var daily = new (long Net, long Break, int People)[days.Length];
+        var breakdown = days.Select(_ => new List<PerformanceDayEmployee>()).ToArray();
         var employees = new List<PerformanceEmployee>();
         foreach (var person in people)
         {
@@ -372,12 +381,14 @@ sealed class SqlStore(IConfiguration configuration)
                 daily[index].Net += day.NetSeconds;
                 daily[index].Break += day.BreakSeconds;
                 if (worked) daily[index].People++;
+                if (day.NetSeconds > 0 || day.BreakSeconds > 0)
+                    breakdown[index].Add(new PerformanceDayEmployee(person.Id, person.Name, day.NetSeconds, day.BreakSeconds));
             }
             employees.Add(new PerformanceEmployee(person.Id, person.Name, person.Active, workedDays,
                 total.NetSeconds, total.BreakSeconds, total.OpenShifts));
         }
         return new PerformanceReport(month.First, month.Last, employees.OrderByDescending(person => person.NetSeconds).ToArray(),
-            days.Select((day, index) => new PerformanceDay(day.First, daily[index].Net, daily[index].Break, daily[index].People)).ToArray());
+            days.Select((day, index) => new PerformanceDay(day.First, daily[index].Net, daily[index].Break, daily[index].People, breakdown[index])).ToArray());
     }
 
     public async Task<long> CreateLeave(int admin, int employee, string type, DateOnly start, DateOnly end,
@@ -506,7 +517,7 @@ sealed class SqlStore(IConfiguration configuration)
 
 sealed record ScanResult(string Employee, string Operation);
 sealed record AdminScanner(int Id, string Username, string FullName, bool Enabled);
-sealed record EmployeeRow(int Id, string EmployeeNumber, string FullName, DateOnly HireDate, bool Active, string? Username);
+sealed record EmployeeRow(int Id, string EmployeeNumber, string FullName, DateOnly HireDate, bool Active, string? Username, string? Role, int PendingLeaveCount, int PendingAnnualLeaveCount, DateOnly? FirstPendingLeaveDate);
 
 sealed record StaffDashboard(string FullName, string State, DateTime? StartUtc, DateTime? EndUtc,
     DateTime? BreakStartUtc, long GrossSeconds, long BreakSeconds, long NetSeconds, string[] AllowedOperations, int ShiftNumber = 0)

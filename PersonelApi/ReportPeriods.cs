@@ -62,5 +62,7 @@ sealed record WorkReport(int EmployeeId, string FullName, IReadOnlyList<PeriodSu
     IReadOnlyList<Leave> Leave, decimal AnnualLeaveBalance);
 
 sealed record PerformanceEmployee(int Id, string FullName, bool Active, int WorkedDays, long NetSeconds, long BreakSeconds, int OpenShifts);
-sealed record PerformanceDay(DateOnly Date, long NetSeconds, long BreakSeconds, int Employees);
+sealed record PerformanceDayEmployee(int Id, string FullName, long NetSeconds, long BreakSeconds);
+sealed record PerformanceDay(DateOnly Date, long NetSeconds, long BreakSeconds, int Employees,
+    IReadOnlyList<PerformanceDayEmployee> Breakdown);
 sealed record PerformanceReport(DateOnly Start, DateOnly End, IReadOnlyList<PerformanceEmployee> Employees, IReadOnlyList<PerformanceDay> Days);
