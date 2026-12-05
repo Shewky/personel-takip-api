@@ -64,6 +64,7 @@ app.Use(async (context, next) =>
     }
 });
 app.UseRateLimiter();
+WebPanel.Map(app);
 
 app.MapGet("/health", async (SqlStore store, CancellationToken ct) =>
 {
@@ -97,11 +98,21 @@ v1.MapPost("/password", async (HttpContext context, PasswordRequest input, SqlSt
     if (!Credentials.Verify(Input.Required(input.CurrentPassword, 150, "Mevcut parola", false), user.PasswordHash))
         throw new ApiFailure(400, "Mevcut parola hatalı.");
     var password = Input.NewPassword(input.NewPassword);
+    if (input.ConfirmPassword is not null && !string.Equals(password, input.ConfirmPassword, StringComparison.Ordinal))
+        throw new ApiFailure(400, "Yeni parolalar eşleşmiyor.");
     if (string.Equals(password, input.CurrentPassword, StringComparison.Ordinal))
         throw new ApiFailure(400, "Yeni parola mevcut paroladan farklı olmalıdır.");
     await store.ChangePassword(user, Credentials.Hash(password), ct);
     sessions.RemoveFor(user.Id);
     return Results.NoContent();
+});
+
+v1.MapGet("/work-status", async (HttpContext context, SqlStore store, SessionStore sessions, CancellationToken ct) =>
+{
+    var user = await Auth.User(context, store, sessions, ct);
+    if (user.Role != "PERSONEL" || user.EmployeeId is not int employeeId)
+        throw new ApiFailure(403, "Mesai durumu personel hesabına aittir.");
+    return Results.Ok(await store.WorkStatus(employeeId, ct));
 });
 
 v1.MapPost("/qr", async (HttpContext context, QrRequest input, SqlStore store, SessionStore sessions, CancellationToken ct) =>
@@ -239,7 +250,7 @@ static X509Certificate2? LoadCertificate(string? thumbprint)
 }
 
 record LoginRequest(string? Username, string? Password);
-record PasswordRequest(string? CurrentPassword, string? NewPassword);
+record PasswordRequest(string? CurrentPassword, string? NewPassword, string? ConfirmPassword = null);
 record QrRequest(string? Operation);
 record ScanRequest(string? Qr);
 record EmployeeRequest(string? EmployeeNumber, string? FullName, DateOnly? HireDate, string? Username, string? TemporaryPassword);

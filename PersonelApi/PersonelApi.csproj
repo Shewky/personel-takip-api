@@ -9,6 +9,7 @@
     <PackageReference Include="Microsoft.Data.SqlClient" Version="6.1.3" />
     <PackageReference Include="Microsoft.Extensions.Hosting.WindowsServices" Version="10.0.0" />
     <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="10.0.0" />
+    <EmbeddedResource Include="Web/*" LogicalName="PersonelApi.Web.%(Filename)%(Extension)" />
     <EmbeddedResource Include="Sql/TabletScan.sql" LogicalName="PersonelApi.TabletScan.sql" />
   </ItemGroup>
 </Project>

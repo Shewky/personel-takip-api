@@ -17,12 +17,7 @@ static class Input
         return value;
     }
 
-    public static string NewPassword(string? raw)
-    {
-        var value = Required(raw, 150, "Yeni parola", false);
-        if (value.Length < 12) throw new ApiFailure(400, "Yeni parola en az 12 karakter olmalıdır.");
-        return value;
-    }
+    public static string NewPassword(string? raw) => Required(raw, 150, "Yeni parola", false);
 
     public static string Bearer(HttpContext context)
     {

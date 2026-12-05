@@ -332,6 +332,36 @@ sealed class SqlStore(IConfiguration configuration)
 
 
     private static DateTime Utc(DateTime value) => DateTime.SpecifyKind(value, DateTimeKind.Utc);
+    public async Task<StaffDashboard> WorkStatus(int employeeId, CancellationToken ct)
+    {
+        var now = DateTime.UtcNow;
+        var today = ReportPeriods.For(ReportPeriods.Today).Single(p => p.Kind == "day");
+        await using var db = await Open(ct);
+        await using var cmd = Command(db, """
+            SELECT p.AdSoyad, m.GirisUtc, m.CikisUtc, b.OpenBreakUtc, COALESCE(b.BreakSeconds, 0)
+            FROM personel.Personel p
+            OUTER APPLY (
+                SELECT TOP (1) s.MesaiId, s.GirisUtc, s.CikisUtc
+                FROM personel.Mesai s
+                WHERE s.PersonelId = p.PersonelId AND (s.CikisUtc IS NULL OR s.CikisUtc >= @start)
+                ORDER BY CASE WHEN s.CikisUtc IS NULL THEN 0 ELSE 1 END, s.GirisUtc DESC, s.MesaiId DESC
+            ) m
+            OUTER APPLY (
+                SELECT MAX(CASE WHEN t.BitisUtc IS NULL THEN t.BaslangicUtc END) OpenBreakUtc,
+                    SUM(CASE WHEN COALESCE(t.BitisUtc, @now) >= t.BaslangicUtc
+                        THEN DATEDIFF_BIG(second, t.BaslangicUtc, COALESCE(t.BitisUtc, @now)) ELSE 0 END) BreakSeconds
+                FROM personel.Mola t WHERE t.MesaiId = m.MesaiId AND (m.CikisUtc IS NULL OR t.BitisUtc IS NOT NULL)
+            ) b WHERE p.PersonelId = @id AND p.Aktif = 1;
+            """);
+        Add(cmd, "@id", SqlDbType.Int, employeeId);
+        Add(cmd, "@start", SqlDbType.DateTime2, today.Start);
+        Add(cmd, "@now", SqlDbType.DateTime2, now);
+        await using var row = await cmd.ExecuteReaderAsync(ct);
+        if (!await row.ReadAsync(ct)) throw new ApiFailure(404, "Aktif personel bulunamadı.");
+        return StaffDashboard.Create(row.GetString(0), ReadOptionalUtc(row, 1), ReadOptionalUtc(row, 2),
+            ReadOptionalUtc(row, 3), row.GetInt64(4), now);
+    }
+
     private static DateTime ReadUtc(SqlDataReader reader, int index) => Utc(reader.GetDateTime(index));
     private static DateTime? ReadOptionalUtc(SqlDataReader reader, int index) => reader.IsDBNull(index) ? null : ReadUtc(reader, index);
     private static SqlCommand Command(SqlConnection db, string sql) => new(sql, db) { CommandTimeout = 15 };
@@ -351,3 +381,20 @@ sealed class SqlStore(IConfiguration configuration)
 
 sealed record ScanResult(string Employee, string Operation);
 sealed record EmployeeRow(int Id, string EmployeeNumber, string FullName, DateOnly HireDate, bool Active, string? Username);
+
+sealed record StaffDashboard(string FullName, string State, DateTime? StartUtc, DateTime? EndUtc,
+    DateTime? BreakStartUtc, long GrossSeconds, long BreakSeconds, long NetSeconds, string[] AllowedOperations)
+{
+    public static StaffDashboard Create(string name, DateTime? start, DateTime? end, DateTime? pause,
+        long breakSeconds, DateTime now)
+    {
+        var gross = start.HasValue ? Math.Max(0L, (long)((end ?? now) - start.Value).TotalSeconds) : 0L;
+        var breaks = Math.Clamp(breakSeconds, 0, gross);
+        string state;
+        string[] operations;
+        if (!start.HasValue || end.HasValue) { state = "OUT"; operations = ["GIRIS"]; }
+        else if (pause.HasValue) { state = "BREAK"; operations = ["MOLA_BITIR"]; }
+        else { state = "WORK"; operations = ["CIKIS", "MOLA_BASLAT"]; }
+        return new StaffDashboard(name, state, start, end, pause, gross, breaks, gross - breaks, operations);
+    }
+}

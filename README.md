@@ -44,3 +44,14 @@ QR işlemleri GIRIS, CIKIS, MOLA_BASLAT ve MOLA_BITIR. 60 saniye geçerli PT1 ko
 
 İlk kurulum için HTA’da oluşturulmuş personel şeması gerekir. Bu kaynak paketinde Windows hizmetini makineye kaydetme, Android ekranları ve HTA güncelleme akışı yer almaz.
 
+## Web paneli ve Android 0.1.3
+
+GitHub Actions üzerinden Android APK ve yeni Personel API paketini derleyin. Mesai durumuna göre değişen Android ana ekranı için önce API paketini güncelleyin.
+
+1. Derlenen PersonelApi-win-x64 paketini açın ve aynı adlı klasörü Personel_Kurulum.hta dosyasının yanına koyun.
+2. Güncel HTA içinde Ayarlar → API ve Web Panelini Güncelle düğmesini kullanın. Bu adım PersonelApi hizmetini kısa süreyle yeniden başlatır.
+3. Ayarlar → Cihaz Bağla bölümündeki /panel adresini iPhone veya iPad üzerinde Safari ile açın. Cihaz ana bilgisayar ile aynı işletme ağında olmalıdır.
+
+Safari, API adresiyle eşleşen ve cihazın güvendiği bir HTTPS sertifikası ister. Kurulu özel sertifikanız iOS üzerinde uygun bir güven profiliyle yüklenmiş olmalı ve tam güven açık olmalıdır. Kurumun geçerli HTTPS sertifikası ve sunucu adı varsa bu adres de kullanılabilir. Kamera okutması sırasında Safari kamera izni ister. Windows üzerindeki ana bilgisayarın genel sertifika dosyası C:\Program Files\PersonelTakip\PersonelApi.cer konumundadır. Özel anahtarı personele dağıtmayın.
+
+Panelde personel girişi, parola değiştirme, mesai/mola QR işlemleri, kamera veya barkod okuyucuyla QR okutma, çalışma ve izin kayıtları ile yönetim ekranları bulunur. Kamera okutucusu için yönetimden alınan cihaz eşleştirme anahtarı gerekir.
