@@ -216,6 +216,29 @@ v1.MapDelete("/admin/devices/{id:int}", async (HttpContext context, int id,
 });
 
 
+v1.MapPost("/leave", async (HttpContext context, PersonalLeaveRequest input, SqlStore store,
+    SessionStore sessions, CancellationToken ct) =>
+{
+    var user = await Auth.User(context, store, sessions, ct);
+    if (user.Role != "PERSONEL" || user.EmployeeId is not int employee)
+        throw new ApiFailure(403, "İzin talebi personel hesabından gönderilir.");
+    var type = Input.Required(input.Type, 10, "İzin türü").ToUpperInvariant();
+    if (type is not ("YILLIK" or "GUNLUK") || input.StartDate is not DateOnly start ||
+        input.EndDate is not DateOnly end || start.Year < 1900 || end.Year > 9998 || end < start || end.DayNumber - start.DayNumber >= 99999)
+        throw new ApiFailure(400, "İzin türünü ve tarih aralığını kontrol edin.");
+    var note = string.IsNullOrWhiteSpace(input.Note) ? null : Input.Required(input.Note, 500, "Açıklama");
+    var leaveId = await store.CreateLeave(user.Id, employee, type, start, end,
+        end.DayNumber - start.DayNumber + 1, type == "YILLIK", note, ct);
+    return Results.Ok(new { leaveId });
+});
+
+v1.MapGet("/admin/performance", async (HttpContext context, DateOnly? date, SqlStore store,
+    SessionStore sessions, CancellationToken ct) =>
+{
+    await Auth.Admin(context, store, sessions, ct);
+    return Results.Ok(await store.Performance(date ?? ReportPeriods.Today, ct));
+});
+
 v1.MapPost("/admin/leave", async (HttpContext context, LeaveRequest input, SqlStore store,
     SessionStore sessions, CancellationToken ct) =>
 {
@@ -232,11 +255,11 @@ v1.MapPost("/admin/leave", async (HttpContext context, LeaveRequest input, SqlSt
     return Results.Ok(new { leaveId });
 });
 
-v1.MapPost("/admin/leave/{id:long}/approve", async (HttpContext context, long id, SqlStore store,
+v1.MapPost("/admin/leave/{id:long}/approve", async (HttpContext context, long id, bool? deductAnnual, SqlStore store,
     SessionStore sessions, CancellationToken ct) =>
 {
     var admin = await Auth.Admin(context, store, sessions, ct);
-    await store.UpdateLeave(admin.Id, id, cancel: false, ct);
+    await store.UpdateLeave(admin.Id, id, cancel: false, ct, deductAnnual);
     return Results.NoContent();
 });
 
@@ -300,5 +323,6 @@ record ScanRequest(string? Qr);
 record EmployeeRequest(string? EmployeeNumber, string? FullName, DateOnly? HireDate, string? Username, string? TemporaryPassword, string? Role = null, bool CanScan = false);
 record DeviceRequest(string? Name);
 record ScannerPermission(bool Enabled);
+record PersonalLeaveRequest(string? Type, DateOnly? StartDate, DateOnly? EndDate, string? Note);
 record LeaveRequest(int EmployeeId, string? Type, DateOnly? StartDate, DateOnly? EndDate, decimal? Days, bool? DeductAnnual, string? Note);
 record LeaveBalanceRequest(int EmployeeId, string? Type, decimal Days, string? Note);

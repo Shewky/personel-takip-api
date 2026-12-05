@@ -327,6 +327,59 @@ sealed class SqlStore(IConfiguration configuration)
             shifts.Values.ToArray(), leave, row.GetDecimal(0));
     }
 
+    public async Task<PerformanceReport> Performance(DateOnly date, CancellationToken ct)
+    {
+        var month = ReportPeriods.For(date).Single(period => period.Kind == "month");
+        var days = Enumerable.Range(0, month.Last.DayNumber - month.First.DayNumber + 1)
+            .Select(offset => ReportPeriods.Day(month.First.AddDays(offset))).ToArray();
+        await using var db = await Open(ct);
+        await using var cmd = Command(db, """
+            SELECT PersonelId, AdSoyad, Aktif FROM personel.Personel ORDER BY AdSoyad, PersonelId;
+            SELECT m.PersonelId, m.MesaiId, m.GirisUtc, m.CikisUtc, b.MolaId, b.BaslangicUtc, b.BitisUtc
+            FROM personel.Mesai m LEFT JOIN personel.Mola b ON b.MesaiId = m.MesaiId
+            WHERE m.GirisUtc < @end AND (m.CikisUtc IS NULL OR m.CikisUtc > @start)
+            ORDER BY m.PersonelId, m.MesaiId, b.BaslangicUtc;
+            """);
+        Add(cmd, "@start", SqlDbType.DateTime2, month.Start);
+        Add(cmd, "@end", SqlDbType.DateTime2, month.End);
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        var people = new List<(int Id, string Name, bool Active)>();
+        while (await reader.ReadAsync(ct)) people.Add((reader.GetInt32(0), reader.GetString(1), reader.GetBoolean(2)));
+        var shifts = new Dictionary<int, Dictionary<long, Shift>>();
+        await reader.NextResultAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            var employee = reader.GetInt32(0);
+            if (!shifts.TryGetValue(employee, out var entries)) shifts.Add(employee, entries = []);
+            var id = reader.GetInt64(1);
+            if (!entries.TryGetValue(id, out var shift))
+                entries.Add(id, shift = new Shift(id, ReadUtc(reader, 2), ReadOptionalUtc(reader, 3), []));
+            if (!reader.IsDBNull(4))
+                shift.Breaks.Add(new Break(reader.GetInt64(4), ReadUtc(reader, 5), ReadOptionalUtc(reader, 6)));
+        }
+        var daily = new (long Net, long Break, int People)[days.Length];
+        var employees = new List<PerformanceEmployee>();
+        foreach (var person in people)
+        {
+            IEnumerable<Shift> entries = shifts.TryGetValue(person.Id, out var records) ? records.Values : Array.Empty<Shift>();
+            var total = ReportPeriods.Summarize(month, entries);
+            var workedDays = 0;
+            for (var index = 0; index < days.Length; index++)
+            {
+                var day = ReportPeriods.Summarize(days[index], entries);
+                var worked = day.GrossSeconds > 0 || day.OpenShifts > 0;
+                if (worked) workedDays++;
+                daily[index].Net += day.NetSeconds;
+                daily[index].Break += day.BreakSeconds;
+                if (worked) daily[index].People++;
+            }
+            employees.Add(new PerformanceEmployee(person.Id, person.Name, person.Active, workedDays,
+                total.NetSeconds, total.BreakSeconds, total.OpenShifts));
+        }
+        return new PerformanceReport(month.First, month.Last, employees.OrderByDescending(person => person.NetSeconds).ToArray(),
+            days.Select((day, index) => new PerformanceDay(day.First, daily[index].Net, daily[index].Break, daily[index].People)).ToArray());
+    }
+
     public async Task<long> CreateLeave(int admin, int employee, string type, DateOnly start, DateOnly end,
         decimal days, bool deduct, string? note, CancellationToken ct)
     {
@@ -350,7 +403,7 @@ sealed class SqlStore(IConfiguration configuration)
         return id;
     }
 
-    public async Task UpdateLeave(int admin, long id, bool cancel, CancellationToken ct)
+    public async Task UpdateLeave(int admin, long id, bool cancel, CancellationToken ct, bool? deductAnnual = null)
     {
         await using var db = await Open(ct);
         await using var cmd = Command(db, cancel ? """
@@ -360,12 +413,14 @@ sealed class SqlStore(IConfiguration configuration)
             SELECT @@ROWCOUNT;
             """ : """
             UPDATE personel.Izin
-            SET Durum = 'ONAYLI', OnaylayanKullaniciId = @admin, OnayUtc = SYSUTCDATETIME()
+            SET Durum = 'ONAYLI', OnaylayanKullaniciId = @admin, OnayUtc = SYSUTCDATETIME(),
+                YillikIzindenDus = COALESCE(@deduct, YillikIzindenDus)
             WHERE IzinId = @id AND Durum = 'BEKLIYOR';
             SELECT @@ROWCOUNT;
             """);
         Add(cmd, "@admin", SqlDbType.Int, admin);
         Add(cmd, "@id", SqlDbType.BigInt, id);
+        if (!cancel) Add(cmd, "@deduct", SqlDbType.Bit, (object?)deductAnnual ?? DBNull.Value);
         if ((int)(await cmd.ExecuteScalarAsync(ct) ?? 0) != 1)
             throw new ApiFailure(409, "İzin kaydı bulunamadı veya bu işleme uygun değil.");
     }

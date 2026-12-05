@@ -5,6 +5,8 @@ static class ReportPeriods
 
     public static DateOnly Today => DateOnly.FromDateTime(TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, Turkey));
 
+    public static Period Day(DateOnly date) => Period("day", date, date.AddDays(1));
+
     public static Period[] For(DateOnly date)
     {
         if (date.Year is < 1900 or > 9998) throw new ApiFailure(400, "Rapor tarihi aralık dışında.");
@@ -58,3 +60,7 @@ sealed record Break(long Id, DateTime StartUtc, DateTime? EndUtc);
 sealed record Leave(long Id, string Type, DateOnly StartDate, DateOnly EndDate, decimal Days, bool DeductsAnnual, string Status);
 sealed record WorkReport(int EmployeeId, string FullName, IReadOnlyList<PeriodSummary> Periods, IReadOnlyList<Shift> Shifts,
     IReadOnlyList<Leave> Leave, decimal AnnualLeaveBalance);
+
+sealed record PerformanceEmployee(int Id, string FullName, bool Active, int WorkedDays, long NetSeconds, long BreakSeconds, int OpenShifts);
+sealed record PerformanceDay(DateOnly Date, long NetSeconds, long BreakSeconds, int Employees);
+sealed record PerformanceReport(DateOnly Start, DateOnly End, IReadOnlyList<PerformanceEmployee> Employees, IReadOnlyList<PerformanceDay> Days);
