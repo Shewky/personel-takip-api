@@ -53,7 +53,7 @@ static class ReportPeriods
 }
 sealed record Period(string Kind, DateOnly First, DateOnly Last, DateTime Start, DateTime End);
 sealed record PeriodSummary(string Kind, DateOnly Start, DateOnly End, long GrossSeconds, long BreakSeconds, long NetSeconds, int OpenShifts);
-sealed record Shift(long Id, DateTime StartUtc, DateTime? EndUtc, List<Break> Breaks);
+sealed record Shift(long Id, DateTime StartUtc, DateTime? EndUtc, List<Break> Breaks, int ShiftNumber = 0);
 sealed record Break(long Id, DateTime StartUtc, DateTime? EndUtc);
 sealed record Leave(long Id, string Type, DateOnly StartDate, DateOnly EndDate, decimal Days, bool DeductsAnnual, string Status);
 sealed record WorkReport(int EmployeeId, string FullName, IReadOnlyList<PeriodSummary> Periods, IReadOnlyList<Shift> Shifts,

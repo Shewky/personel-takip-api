@@ -82,7 +82,8 @@ v1.MapPost("/login", async (LoginRequest input, SqlStore store, SessionStore ses
     if (user is null || !valid || !user.Active) throw new ApiFailure(401, "Kullanıcı adı veya parola hatalı.");
     var session = sessions.Create(user);
     return Results.Ok(new { token = session.Token, expiresUtc = session.Expiry, user.Role,
-        user.EmployeeId, passwordChangeRequired = user.MustChange });
+        user.EmployeeId, passwordChangeRequired = user.MustChange,
+        canScan = user.CanScan, canManageAdmins = user.IsPrimaryAdmin });
 }).RequireRateLimiting("login");
 
 v1.MapPost("/logout", (HttpContext context, SessionStore sessions) =>
@@ -132,11 +133,36 @@ v1.MapPost("/scan", async (HttpContext context, ScanRequest input, SqlStore stor
 {
     var device = Input.Bearer(context);
     if (!Credentials.IsToken(device)) throw new ApiFailure(401, "Tablet anahtarı geçersiz.");
-    var qr = Input.Required(input.Qr, 47, "QR kodu");
-    if (!qr.StartsWith("PT1:", StringComparison.Ordinal) || !Credentials.IsToken(qr[4..]))
-        throw new ApiFailure(400, "Personel takip QR kodu okunamadı.");
-    return Results.Ok(await store.Scan(Credentials.Digest(device), Credentials.Digest(qr[4..]), ct));
+    return Results.Ok(await store.Scan(Credentials.Digest(device), ScanCode(input), ct));
 }).RequireRateLimiting("scan");
+
+v1.MapPost("/admin/scan", async (HttpContext context, ScanRequest input, SqlStore store,
+    SessionStore sessions, CancellationToken ct) =>
+{
+    var user = await Auth.Admin(context, store, sessions, ct);
+    if (!user.CanScan) throw new ApiFailure(403, "Bu yönetici hesabında okutma yetkisi kapalı.");
+    return Results.Ok(await store.Scan(Credentials.AdminScannerDigest(user.Id), ScanCode(input), ct));
+}).RequireRateLimiting("scan");
+
+v1.MapGet("/admin/scanner-status", async (HttpContext context, SqlStore store, SessionStore sessions, CancellationToken ct) =>
+{
+    var user = await Auth.Admin(context, store, sessions, ct);
+    return Results.Ok(new { canScan = user.CanScan, canManageAdmins = user.IsPrimaryAdmin });
+});
+
+v1.MapGet("/admin/scanners", async (HttpContext context, SqlStore store, SessionStore sessions, CancellationToken ct) =>
+{
+    await PrimaryAdmin(context, store, sessions, ct);
+    return Results.Ok(await store.AdminScanners(ct));
+});
+
+v1.MapPut("/admin/scanners/{id:int}", async (HttpContext context, int id, ScannerPermission input,
+    SqlStore store, SessionStore sessions, CancellationToken ct) =>
+{
+    await PrimaryAdmin(context, store, sessions, ct);
+    if (!await store.SetAdminScanner(id, input.Enabled, ct)) throw new ApiFailure(404, "Yönetici hesabı bulunamadı.");
+    return Results.NoContent();
+});
 
 v1.MapGet("/report", async (HttpContext context, int? employeeId, DateOnly? date,
     SqlStore store, SessionStore sessions, CancellationToken ct) =>
@@ -158,13 +184,17 @@ v1.MapGet("/admin/employees", async (HttpContext context, SqlStore store, Sessio
 v1.MapPost("/admin/employees", async (HttpContext context, EmployeeRequest input,
     SqlStore store, SessionStore sessions, CancellationToken ct) =>
 {
-    await Auth.Admin(context, store, sessions, ct);
+    var owner = await Auth.Admin(context, store, sessions, ct);
+    var role = input.Role?.Trim().ToUpperInvariant() ?? "PERSONEL";
+    if (role is not ("PERSONEL" or "ADMIN")) throw new ApiFailure(400, "Hesap rolü geçersiz.");
+    if (role == "ADMIN" && !owner.IsPrimaryAdmin) throw new ApiFailure(403, "Bu işlem için ana admin hesabı gerekir.");
+    if (role == "PERSONEL" && input.CanScan) throw new ApiFailure(400, "Okutma yetkisi yönetici hesabına verilebilir.");
     var employeeId = await store.CreateEmployee(
         Input.Required(input.EmployeeNumber, 30, "Personel numarası"),
         Input.Required(input.FullName, 150, "Ad soyad"),
         input.HireDate ?? throw new ApiFailure(400, "İşe giriş tarihini girin."),
         Input.Required(input.Username, 80, "Kullanıcı adı"),
-        Credentials.Hash(Input.NewPassword(input.TemporaryPassword)), ct);
+        Credentials.Hash(Input.NewPassword(input.TemporaryPassword)), role, input.CanScan, ct);
     return Results.Ok(new { employeeId });
 });
 
@@ -235,6 +265,20 @@ v1.MapPost("/admin/annual-leave", async (HttpContext context, LeaveBalanceReques
 
 app.Run();
 
+static byte[] ScanCode(ScanRequest input)
+{
+    var qr = Input.Required(input.Qr, 47, "QR kodu");
+    if (!qr.StartsWith("PT1:", StringComparison.Ordinal) || !Credentials.IsToken(qr[4..]))
+        throw new ApiFailure(400, "Personel takip QR kodu okunamadı.");
+    return Credentials.Digest(qr[4..]);
+}
+
+static async Task PrimaryAdmin(HttpContext context, SqlStore store, SessionStore sessions, CancellationToken ct)
+{
+    var user = await Auth.Admin(context, store, sessions, ct);
+    if (!user.IsPrimaryAdmin) throw new ApiFailure(403, "Bu işlem için ana admin hesabı gerekir.");
+}
+
 static X509Certificate2? LoadCertificate(string? thumbprint)
 {
     if (string.IsNullOrWhiteSpace(thumbprint)) return null;
@@ -253,7 +297,8 @@ record LoginRequest(string? Username, string? Password);
 record PasswordRequest(string? CurrentPassword, string? NewPassword, string? ConfirmPassword = null);
 record QrRequest(string? Operation);
 record ScanRequest(string? Qr);
-record EmployeeRequest(string? EmployeeNumber, string? FullName, DateOnly? HireDate, string? Username, string? TemporaryPassword);
+record EmployeeRequest(string? EmployeeNumber, string? FullName, DateOnly? HireDate, string? Username, string? TemporaryPassword, string? Role = null, bool CanScan = false);
 record DeviceRequest(string? Name);
+record ScannerPermission(bool Enabled);
 record LeaveRequest(int EmployeeId, string? Type, DateOnly? StartDate, DateOnly? EndDate, decimal? Days, bool? DeductAnnual, string? Note);
 record LeaveBalanceRequest(int EmployeeId, string? Type, decimal Days, string? Note);

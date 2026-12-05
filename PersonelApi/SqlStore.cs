@@ -89,15 +89,18 @@ sealed class SqlStore(IConfiguration configuration)
         await using var db = await Open(ct);
         await using var cmd = Command(db, """
             SELECT k.KullaniciId, k.PersonelId, k.ParolaOzeti, k.Rol, k.ParolaDegistirmeli,
-                   CAST(CASE WHEN k.Aktif = 1 AND (k.Rol = 'ADMIN' OR p.Aktif = 1) THEN 1 ELSE 0 END AS bit)
+                   CAST(CASE WHEN k.Aktif = 1 AND (k.Rol = 'ADMIN' OR p.Aktif = 1) THEN 1 ELSE 0 END AS bit),
+                   k.KullaniciAdi, CAST(CASE WHEN k.Rol = 'ADMIN' AND d.Aktif = 1 THEN 1 ELSE 0 END AS bit)
             FROM personel.Kullanici k LEFT JOIN personel.Personel p ON p.PersonelId = k.PersonelId
+            LEFT JOIN personel.OkutmaCihazi d ON d.AnahtarOzeti = HASHBYTES('SHA2_256', @scannerDomain + CONVERT(varchar(11), k.KullaniciId))
             WHERE
             """ + " " + filter);
         Add(cmd, "@value", type, value, size);
+        Add(cmd, "@scannerDomain", SqlDbType.VarChar, Credentials.AdminScannerDomain, 64);
         await using var row = await cmd.ExecuteReaderAsync(ct);
         if (!await row.ReadAsync(ct)) return null;
         return new UserRow(row.GetInt32(0), row.IsDBNull(1) ? null : row.GetInt32(1), row.GetString(2),
-            row.GetString(3), row.GetBoolean(4), row.GetBoolean(5));
+            row.GetString(3), row.GetBoolean(4), row.GetBoolean(5), row.GetString(6), row.GetBoolean(7));
     }
 
     public async Task ChangePassword(UserRow user, string newHash, CancellationToken ct)
@@ -159,7 +162,7 @@ sealed class SqlStore(IConfiguration configuration)
     }
 
     public async Task<int> CreateEmployee(string number, string fullName, DateOnly hireDate,
-        string username, string hash, CancellationToken ct)
+        string username, string hash, string role, bool canScan, CancellationToken ct)
     {
         await using var db = await Open(ct);
         await using var cmd = Command(db, """
@@ -170,7 +173,12 @@ sealed class SqlStore(IConfiguration configuration)
                 VALUES (@number, @name, @date);
                 DECLARE @id int = CONVERT(int, SCOPE_IDENTITY());
                 INSERT INTO personel.Kullanici (PersonelId, KullaniciAdi, ParolaOzeti, Rol)
-                VALUES (@id, @username, @hash, 'PERSONEL');
+                VALUES (@id, @username, @hash, @role);
+                DECLARE @userId int = CONVERT(int, SCOPE_IDENTITY());
+                IF @canScan = 1
+                    INSERT INTO personel.OkutmaCihazi (CihazAdi, CihazTuru, AnahtarOzeti)
+                    VALUES (N'Yönetici hesabı #' + CONVERT(nvarchar(11), @userId), 'TABLET',
+                            HASHBYTES('SHA2_256', @scannerDomain + CONVERT(varchar(11), @userId)));
                 COMMIT TRANSACTION;
                 SELECT @id;
             END TRY
@@ -184,7 +192,57 @@ sealed class SqlStore(IConfiguration configuration)
         Add(cmd, "@date", SqlDbType.Date, hireDate.ToDateTime(TimeOnly.MinValue));
         Add(cmd, "@username", SqlDbType.NVarChar, username, 80);
         Add(cmd, "@hash", SqlDbType.NVarChar, hash, 512);
+        Add(cmd, "@role", SqlDbType.VarChar, role, 10);
+        Add(cmd, "@canScan", SqlDbType.Bit, canScan);
+        Add(cmd, "@scannerDomain", SqlDbType.VarChar, Credentials.AdminScannerDomain, 64);
         return (int)(await cmd.ExecuteScalarAsync(ct) ?? throw new InvalidOperationException("Personel kaydedilmedi."));
+    }
+
+    public async Task<IReadOnlyList<AdminScanner>> AdminScanners(CancellationToken ct)
+    {
+        await using var db = await Open(ct);
+        await using var cmd = Command(db, """
+            SELECT k.KullaniciId, k.KullaniciAdi, COALESCE(p.AdSoyad, k.KullaniciAdi),
+                   CAST(CASE WHEN d.Aktif = 1 THEN 1 ELSE 0 END AS bit)
+            FROM personel.Kullanici k
+            LEFT JOIN personel.Personel p ON k.PersonelId = p.PersonelId
+            LEFT JOIN personel.OkutmaCihazi d ON d.AnahtarOzeti = HASHBYTES('SHA2_256', @scannerDomain + CONVERT(varchar(11), k.KullaniciId))
+            WHERE k.Rol = 'ADMIN' AND k.Aktif = 1
+            ORDER BY k.KullaniciAdi;
+            """);
+        Add(cmd, "@scannerDomain", SqlDbType.VarChar, Credentials.AdminScannerDomain, 64);
+        await using var row = await cmd.ExecuteReaderAsync(ct);
+        var list = new List<AdminScanner>();
+        while (await row.ReadAsync(ct))
+            list.Add(new AdminScanner(row.GetInt32(0), row.GetString(1), row.GetString(2), row.GetBoolean(3)));
+        return list;
+    }
+
+    public async Task<bool> SetAdminScanner(int userId, bool enabled, CancellationToken ct)
+    {
+        await using var db = await Open(ct);
+        await using var cmd = Command(db, """
+            SET XACT_ABORT ON;
+            BEGIN TRANSACTION;
+            IF NOT EXISTS (SELECT 1 FROM personel.Kullanici WITH (HOLDLOCK)
+                WHERE KullaniciId = @id AND Rol = 'ADMIN' AND Aktif = 1)
+            BEGIN
+                ROLLBACK TRANSACTION;
+                SELECT CAST(0 AS bit);
+                RETURN;
+            END;
+            UPDATE personel.OkutmaCihazi WITH (UPDLOCK, HOLDLOCK) SET Aktif = @enabled
+            WHERE AnahtarOzeti = @digest;
+            IF @@ROWCOUNT = 0 AND @enabled = 1
+                INSERT INTO personel.OkutmaCihazi (CihazAdi, CihazTuru, AnahtarOzeti)
+                VALUES (N'Yönetici hesabı #' + CONVERT(nvarchar(11), @id), 'TABLET', @digest);
+            COMMIT TRANSACTION;
+            SELECT CAST(1 AS bit);
+            """);
+        Add(cmd, "@id", SqlDbType.Int, userId);
+        Add(cmd, "@enabled", SqlDbType.Bit, enabled);
+        Add(cmd, "@digest", SqlDbType.Binary, Credentials.AdminScannerDigest(userId), 32);
+        return await cmd.ExecuteScalarAsync(ct) is true;
     }
 
     public async Task<int> CreateTablet(string name, byte[] hash, CancellationToken ct)
@@ -219,8 +277,14 @@ sealed class SqlStore(IConfiguration configuration)
         await using var cmd = Command(db, """
             SELECT AdSoyad FROM personel.Personel WHERE PersonelId = @id;
 
-            SELECT m.MesaiId, m.GirisUtc, m.CikisUtc, b.MolaId, b.BaslangicUtc, b.BitisUtc
+            SELECT m.MesaiId, m.GirisUtc, m.CikisUtc, b.MolaId, b.BaslangicUtc, b.BitisUtc,
+                (SELECT COUNT(*) FROM personel.Mesai AS previous
+                 WHERE previous.PersonelId = m.PersonelId AND previous.GirisUtc >= dayStart.Utc
+                   AND (previous.GirisUtc < m.GirisUtc OR (previous.GirisUtc = m.GirisUtc AND previous.MesaiId <= m.MesaiId)))
             FROM personel.Mesai AS m LEFT JOIN personel.Mola AS b ON b.MesaiId = m.MesaiId
+            CROSS APPLY (VALUES (CONVERT(date, m.GirisUtc AT TIME ZONE 'UTC' AT TIME ZONE 'Turkey Standard Time'))) AS localDay(Value)
+            CROSS APPLY (VALUES (CONVERT(datetime2, (CONVERT(datetime2, localDay.Value)
+                AT TIME ZONE 'Turkey Standard Time') AT TIME ZONE 'UTC'))) AS dayStart(Utc)
             WHERE m.PersonelId = @id AND m.GirisUtc < @end AND (m.CikisUtc IS NULL OR m.CikisUtc > @start)
             ORDER BY m.GirisUtc, m.MesaiId, b.BaslangicUtc;
 
@@ -246,7 +310,7 @@ sealed class SqlStore(IConfiguration configuration)
             var id = row.GetInt64(0);
             if (!shifts.TryGetValue(id, out var shift))
             {
-                shift = new Shift(id, ReadUtc(row, 1), ReadOptionalUtc(row, 2), []);
+                shift = new Shift(id, ReadUtc(row, 1), ReadOptionalUtc(row, 2), [], row.GetInt32(6));
                 shifts.Add(id, shift);
             }
             if (!row.IsDBNull(3)) shift.Breaks.Add(new Break(row.GetInt64(3), ReadUtc(row, 4), ReadOptionalUtc(row, 5)));
@@ -338,7 +402,12 @@ sealed class SqlStore(IConfiguration configuration)
         var today = ReportPeriods.For(ReportPeriods.Today).Single(p => p.Kind == "day");
         await using var db = await Open(ct);
         await using var cmd = Command(db, """
-            SELECT p.AdSoyad, m.GirisUtc, m.CikisUtc, b.OpenBreakUtc, COALESCE(b.BreakSeconds, 0)
+            SELECT p.AdSoyad, m.GirisUtc, m.CikisUtc, b.OpenBreakUtc, COALESCE(b.BreakSeconds, 0),
+                CASE WHEN m.GirisUtc >= @start AND m.GirisUtc < @dayEnd THEN
+                    (SELECT COUNT(*) FROM personel.Mesai AS previous
+                     WHERE previous.PersonelId = p.PersonelId AND previous.GirisUtc >= @start
+                       AND (previous.GirisUtc < m.GirisUtc OR (previous.GirisUtc = m.GirisUtc AND previous.MesaiId <= m.MesaiId)))
+                    ELSE 0 END
             FROM personel.Personel p
             OUTER APPLY (
                 SELECT TOP (1) s.MesaiId, s.GirisUtc, s.CikisUtc
@@ -355,11 +424,12 @@ sealed class SqlStore(IConfiguration configuration)
             """);
         Add(cmd, "@id", SqlDbType.Int, employeeId);
         Add(cmd, "@start", SqlDbType.DateTime2, today.Start);
+        Add(cmd, "@dayEnd", SqlDbType.DateTime2, today.End);
         Add(cmd, "@now", SqlDbType.DateTime2, now);
         await using var row = await cmd.ExecuteReaderAsync(ct);
         if (!await row.ReadAsync(ct)) throw new ApiFailure(404, "Aktif personel bulunamadı.");
         return StaffDashboard.Create(row.GetString(0), ReadOptionalUtc(row, 1), ReadOptionalUtc(row, 2),
-            ReadOptionalUtc(row, 3), row.GetInt64(4), now);
+            ReadOptionalUtc(row, 3), row.GetInt64(4), now, row.GetInt32(5));
     }
 
     private static DateTime ReadUtc(SqlDataReader reader, int index) => Utc(reader.GetDateTime(index));
@@ -380,13 +450,14 @@ sealed class SqlStore(IConfiguration configuration)
 }
 
 sealed record ScanResult(string Employee, string Operation);
+sealed record AdminScanner(int Id, string Username, string FullName, bool Enabled);
 sealed record EmployeeRow(int Id, string EmployeeNumber, string FullName, DateOnly HireDate, bool Active, string? Username);
 
 sealed record StaffDashboard(string FullName, string State, DateTime? StartUtc, DateTime? EndUtc,
-    DateTime? BreakStartUtc, long GrossSeconds, long BreakSeconds, long NetSeconds, string[] AllowedOperations)
+    DateTime? BreakStartUtc, long GrossSeconds, long BreakSeconds, long NetSeconds, string[] AllowedOperations, int ShiftNumber = 0)
 {
     public static StaffDashboard Create(string name, DateTime? start, DateTime? end, DateTime? pause,
-        long breakSeconds, DateTime now)
+        long breakSeconds, DateTime now, int shiftNumber = 0)
     {
         var gross = start.HasValue ? Math.Max(0L, (long)((end ?? now) - start.Value).TotalSeconds) : 0L;
         var breaks = Math.Clamp(breakSeconds, 0, gross);
@@ -395,6 +466,6 @@ sealed record StaffDashboard(string FullName, string State, DateTime? StartUtc, 
         if (!start.HasValue || end.HasValue) { state = "OUT"; operations = ["GIRIS"]; }
         else if (pause.HasValue) { state = "BREAK"; operations = ["MOLA_BITIR"]; }
         else { state = "WORK"; operations = ["CIKIS", "MOLA_BASLAT"]; }
-        return new StaffDashboard(name, state, start, end, pause, gross, breaks, gross - breaks, operations);
+        return new StaffDashboard(name, state, start, end, pause, gross, breaks, gross - breaks, operations, shiftNumber);
     }
 }

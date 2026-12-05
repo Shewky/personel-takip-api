@@ -62,7 +62,11 @@ function login(){
     });
     app.append(command("Kamera ile Personel QR Okut",scanner));
 }
-async function signOut(){try{await api("/logout","POST");}catch{} session=null;login();}
+async function signOut(){
+    if(!confirm("Oturumu kapatmak istediğinizden emin misiniz?"))return;
+    try{await api("/logout","POST");}catch{}
+    session=null;login();
+}
 function changePassword(initial=false){
     page("Parola değiştir",initial?signOut:home);
     if(initial)paragraph("İlk giriş için geçici parolanı değiştir ve yeniden giriş yap.");
@@ -87,7 +91,9 @@ function home(){
             if(d.startUtc){
                 const date=new Date(d.startUtc), now=new Date();
                 const start=dateFmt.format(date)===dateFmt.format(now)?"Bugün saat "+clock.format(date)+"’da mesaiye başladın.":time(d.startUtc)+" tarihinde mesaiye başladın.";
-                summary=start+(d.endUtc?"\nÇıkış "+time(d.endUtc):d.breakStartUtc?"\nMola başlangıcı "+time(d.breakStartUtc):"")+
+                const ordinal=dateFmt.format(date)===dateFmt.format(now)&&d.shiftNumber>1
+                    ?"\nBugün başlattığınız "+d.shiftNumber+". mesainiz.":"";
+                summary=start+ordinal+(d.endUtc?"\nÇıkış "+time(d.endUtc):d.breakStartUtc?"\nMola başlangıcı "+time(d.breakStartUtc):"")+
                     "\n"+Math.floor(d.breakSeconds/60)+" dakika mola kullandın.\nToplam mesai "+duration(d.grossSeconds)+" · Net çalışma "+duration(d.netSeconds);
             }
             card("Mesai özeti",summary,status);
@@ -97,6 +103,15 @@ function home(){
         if(pageId===id)timer=setTimeout(refresh,8000);
     }
     refresh();
+}
+function drawQr(canvas,value){
+    const code=qrcode(0,"M");code.addData(value);code.make();
+    const size=canvas.width,n=code.getModuleCount(),ctx=canvas.getContext("2d");
+    const step=Math.floor(size/(n+8)),start=Math.floor((size-n*step)/2);
+    ctx.fillStyle="#fff";ctx.fillRect(0,0,size,size);ctx.fillStyle="#152e28";
+    for(let row=0;row<n;row++)for(let col=0;col<n;col++){
+        if(code.isDark(row,col))ctx.fillRect(start+col*step,start+row*step,step,step);
+    }
 }
 function showQr(operation){
     const id=page(ops[operation],home), canvas=el("canvas"), countdown=el("p");
@@ -111,10 +126,7 @@ function showQr(operation){
             if(now>=nextRead){const d=await api("/work-status");if(pageId!==id)return;if(!d.allowedOperations.includes(operation)){home();return;}nextRead=now+5000;}
             if(now>=expires){
                 const d=await api("/qr","POST",{operation});if(pageId!==id)return;
-                const code=qrcode(0,"M");code.addData(d.qr);code.make();
-                const n=code.getModuleCount(),ctx=canvas.getContext("2d"),step=Math.floor(270/(n+8)),start=Math.floor((270-n*step)/2);
-                ctx.fillStyle="#fff";ctx.fillRect(0,0,270,270);ctx.fillStyle="#152e28";
-                for(let i=0;i<n;i++)for(let j=0;j<n;j++)if(code.isDark(i,j))ctx.fillRect(start+j*step,start+i*step,step,step);
+                drawQr(canvas,d.qr);
                 expires=new Date(d.expiresUtc).getTime();
             }
             countdown.textContent=Math.max(0,Math.ceil((expires-Date.now())/1000))+" saniye kaldı.";
@@ -123,46 +135,105 @@ function showQr(operation){
     }
     tick();
 }
-function scanner(){
+function scanner(useAdmin=false){
     const id=page("Personel QR okut",session?home:login);
-    const f=el("form"), key=input(f,"Okutucu eşleştirme anahtarı","device","password",sessionStorage.getItem("personelDevice")||"");
+    const f=el("form"), key=useAdmin?null:input(f,"Okutucu eşleştirme anahtarı","device","password",sessionStorage.getItem("personelDevice")||"");
     const video=el("video");video.setAttribute("playsinline","");video.muted=true;app.append(f,video);
     async function submit(qr){
-        const device=key.value.trim();if(!device)throw new Error("Okutucu anahtarını girin.");
-        sessionStorage.setItem("personelDevice",device);
-        const res=await api("/scan","POST",{qr},device);
+        let res;
+        if(useAdmin)res=await api("/admin/scan","POST",{qr});
+        else{
+            const device=key.value.trim();
+            if(!device)throw new Error("Okutucu anahtarını girin.");
+            sessionStorage.setItem("personelDevice",device);
+            res=await api("/scan","POST",{qr},device);
+        }
         if(pageId===id)info(ops[res.operation]+" kaydedildi · "+res.employee);
     }
-    f.append(command("Ön Kamerayı Aç",async ()=>{
-        if(!key.value.trim())throw new Error("Okutucu anahtarını girin.");
+    async function scanFront(onResult,requireFront=false){
         if(!navigator.mediaDevices?.getUserMedia || !window.ZXing)throw new Error("Kamera için güvenilen HTTPS bağlantısı ve kamera izni gerekir.");
         if(camera)camera.reset();const reader=new ZXing.BrowserQRCodeReader();camera=reader;
         let consumed=false;
-        try{await reader.decodeFromConstraints({video:{facingMode:"user"},audio:false},video,result=>{
+        try{await reader.decodeFromConstraints({video:{facingMode:requireFront?{exact:"user"}:"user"},audio:false},video,result=>{
             if(!result || consumed || pageId!==id)return;consumed=true;reader.reset();camera=null;
-            submit(result.getText()).catch(err=>info(err.message,true));
+            Promise.resolve().then(()=>onResult(result.getText())).catch(err=>{if(pageId===id)info(err.message,true);});
         });if(pageId!==id)reader.reset();}
         catch(error){reader.reset();if(camera===reader)camera=null;throw error;}
+    }
+    if(!useAdmin)f.append(command("Tablet Anahtarı QR Kodunu Okut",()=>scanFront(value=>{
+        const match=/^PTDEV1:([A-Za-z0-9_-]{43})$/.exec(value);
+        if(!match || match[0]!==value)throw new Error("Yöneticinin oluşturduğu tablet anahtarı QR kodunu okutun.");
+        sessionStorage.setItem("personelDevice",match[1]);
+        key.value=match[1];
+        info("Tablet anahtarı bu tarayıcı oturumu için kaydedildi.");
+    },true)));
+    f.append(command("Ön Kamerayı Aç",()=>{
+        if(!useAdmin&&!key.value.trim())throw new Error("Okutucu anahtarını girin.");
+        return scanFront(submit);
     },true));
     const code=input(f,"Barkod okuyucu veya QR metni","qr");code.required=false;
     const b=el("button","Kodu Kaydet");b.type="submit";f.append(b);
     f.onsubmit=async event=>{event.preventDefault();try{await submit(code.value.trim());code.value="";}catch(e){info(e.message,true);}};
 }
 function admin(){
-    page("Yönetim");const actions=el("div",undefined,"actions");
-    actions.append(command("Personel Listesi ve Raporlar",employees,true),command("Personel Oluştur",employee),command("Okutucu Eşleştir",pair),command("QR Okut",scanner),command("Parolamı Değiştir",()=>changePassword()));
+    const id=page("Yönetim"), actions=el("div",undefined,"actions");
+    actions.append(command("Personel Listesi ve Raporlar",employees,true),command("Kullanıcı Oluştur",employee),
+        command("Okutucu Eşleştir",pair),command("Tablet Okutucu",scanner),command("Parolamı Değiştir",()=>changePassword()));
+    if(session.canManageAdmins)actions.append(command("Yönetici Okutma Yetkileri",adminScanners));
+    const scanAction=command("Giriş-Çıkış Okut",()=>scanner(true),true);
+    scanAction.hidden=!session.canScan;
+    actions.append(scanAction);
     app.append(actions);
+    api("/admin/scanner-status").then(access=>{
+        if(pageId!==id||!session)return;
+        session.canScan=access.canScan;
+        scanAction.hidden=!access.canScan;
+    }).catch(()=>{});
 }
-async function employees(){const id=page("Personel listesi",admin);const rows=await api("/admin/employees");if(pageId!==id)return;if(!rows.length)paragraph("Henüz personel kaydı yok.");for(const r of rows){const c=card(r.fullName,r.employeeNumber);c.append(command("Çalışma ve İzin",()=>report(r.id,today()),true));}}
+async function adminScanners(){
+    const id=page("Yönetici Okutma Yetkileri",admin);
+    const entries=await api("/admin/scanners");
+    if(pageId!==id)return;
+    for(const account of entries){
+        const entry=card(account.fullName,account.username+(account.enabled?" · Okutma açık":" · Okutma kapalı"));
+        entry.append(command(account.enabled?"Okutmayı Kapat":"Okutmayı Aç",async()=>{
+            await api("/admin/scanners/"+account.id,"PUT",{enabled:!account.enabled});
+            if(pageId===id)await adminScanners();
+        },!account.enabled));
+    }
+}async function employees(){const id=page("Personel listesi",admin);const rows=await api("/admin/employees");if(pageId!==id)return;if(!rows.length)paragraph("Henüz personel kaydı yok.");for(const r of rows){const c=card(r.fullName,r.employeeNumber);c.append(command("Çalışma ve İzin",()=>report(r.id,today()),true));}}
 function employee(){
-    page("Personel oluştur",admin);
-    form([["Personel numarası","employeeNumber"],["Ad soyad","fullName"],["İşe giriş tarihi","hireDate","date",today()],["Kullanıcı adı","username"],["Geçici parola","temporaryPassword","password"]],"Personeli Kaydet",async data=>{await api("/admin/employees","POST",data);await employees();info("Personel hesabı oluşturuldu.");});
-}
-function pair(){
-    page("Okutucu eşleştir",admin);
+    page("Kullanıcı oluştur",admin);
+    const f=form([["Personel numarası","employeeNumber"],["Ad soyad","fullName"],["İşe giriş tarihi","hireDate","date",today()],
+        ["Kullanıcı adı","username"],["Geçici parola","temporaryPassword","password"]],"Kullanıcıyı Kaydet",async data=>{
+        const {adminRole,scan,...fields}=data;
+        const role=adminRole==="on"?"ADMIN":"PERSONEL";
+        await api("/admin/employees","POST",{...fields,role,canScan:role==="ADMIN"&&scan==="on"});
+        await employees();
+        info(role==="ADMIN"?"Yönetici hesabı oluşturuldu.":"Personel hesabı oluşturuldu.");
+    });
+    if(session.canManageAdmins){
+        const role=el("input"), scan=el("input");
+        role.type=scan.type="checkbox";role.name="adminRole";scan.name="scan";scan.disabled=true;
+        role.onchange=()=>{scan.disabled=!role.checked;if(scan.disabled)scan.checked=false;};
+        const roleLabel=el("label"),scanLabel=el("label");
+        roleLabel.append(role,document.createTextNode(" Yönetici hesabı"));
+        scanLabel.append(scan,document.createTextNode(" Giriş-çıkış okutabilsin"));
+        f.insertBefore(roleLabel,f.lastElementChild); f.insertBefore(scanLabel,f.lastElementChild);
+    }
+}function pair(){
+    const id=page("Okutucu eşleştir",admin);let pairingCard;
     form([["Okutucu adı","name"]],"Eşleştirme Anahtarı Oluştur",async data=>{
         const res=await api("/admin/devices","POST",data);
-        const c=card("Okutucu anahtarı","Bu anahtarı okutucu ekranında kullanın."); c.append(el("output",res.key));
+        if(pageId!==id)return;
+        if(!/^[A-Za-z0-9_-]{43}$/.test(res.key))throw new Error("API geçerli bir tablet anahtarı döndürmedi.");
+        if(pairingCard)pairingCard.remove();
+        const c=card("Okutucu anahtarı","Tablette Ayarlar → Tablet Anahtarı QR Kodunu Okut düğmesine basın.");
+        pairingCard=c;
+        const canvas=el("canvas");canvas.id="qrcode";canvas.width=270;canvas.height=270;
+        canvas.setAttribute("aria-label","Tablet anahtarı QR kodu");
+        drawQr(canvas,"PTDEV1:"+res.key);
+        c.append(canvas,el("output",res.key));
         c.append(command("Anahtarı Bu Tarayıcıda Kullan",()=>{sessionStorage.setItem("personelDevice",res.key);scanner();}));
     });
 }
@@ -183,7 +254,8 @@ async function report(employeeId,date){
         const lines=["Giriş: "+time(shift.startUtc),"Çıkış: "+(shift.endUtc?time(shift.endUtc):"Henüz çıkış yapılmadı")];
         shift.breaks.forEach((b,i)=>lines.push("",(i+1)+". mola · "+duration(diff(b.startUtc,b.endUtc)),"Başlangıç: "+time(b.startUtc),"Bitiş: "+(b.endUtc?time(b.endUtc):"Devam ediyor")));
         lines.push("","Toplam mola: "+duration(breaks),"Brüt mesai: "+duration(gross),"Net çalışma: "+duration(gross-breaks));
-        card(shift.endUtc?"Tamamlanan mesai":"Devam eden mesai",lines.join("\n"));
+        const state=shift.endUtc?"Tamamlanan mesai":"Devam eden mesai";
+        card(shift.shiftNumber>0?shift.shiftNumber+". mesai · "+state:state,lines.join("\n"));
     }
     app.append(el("h2","İzinler"));paragraph("Yıllık izin bakiyesi "+d.annualLeaveBalance+" gün.");
     if(manage){const a=el("div",undefined,"actions");a.append(command("İzin Kaydı Oluştur",()=>leave(employeeId,date)),command("Yıllık İzin Hakkı Ekle",()=>grant(employeeId,date)));app.append(a);}
