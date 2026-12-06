@@ -87,7 +87,7 @@ v1.MapPost("/login", async (LoginRequest input, SqlStore store, SessionStore ses
     var session = sessions.Create(user);
     return Results.Ok(new { token = session.Token, expiresUtc = session.Expiry, user.Role,
         user.EmployeeId, passwordChangeRequired = user.MustChange,
-        canScan = user.CanScan, canManageAdmins = user.IsPrimaryAdmin, canWork = user.CanWork });
+        canManageAdmins = user.IsPrimaryAdmin, canWork = user.CanWork });
 }).RequireRateLimiting("login");
 
 v1.MapPost("/presence", async (HttpContext context, SqlStore store, SessionStore sessions, CancellationToken ct) =>
@@ -147,34 +147,6 @@ v1.MapPost("/scan", async (HttpContext context, ScanRequest input, SqlStore stor
     return Results.Ok(await store.Scan(Credentials.Digest(device), ScanCode(input), ct));
 }).RequireRateLimiting("scan");
 
-v1.MapPost("/admin/scan", async (HttpContext context, ScanRequest input, SqlStore store,
-    SessionStore sessions, CancellationToken ct) =>
-{
-    var user = await Auth.Admin(context, store, sessions, ct);
-    if (!user.CanScan) throw new ApiFailure(403, "Bu yönetici hesabında okutma yetkisi kapalı.");
-    return Results.Ok(await store.Scan(Credentials.AdminScannerDigest(user.Id), ScanCode(input), ct));
-}).RequireRateLimiting("scan");
-
-v1.MapGet("/admin/scanner-status", async (HttpContext context, SqlStore store, SessionStore sessions, CancellationToken ct) =>
-{
-    var user = await Auth.Admin(context, store, sessions, ct);
-    return Results.Ok(new { canScan = user.CanScan, canManageAdmins = user.IsPrimaryAdmin, canWork = user.CanWork });
-});
-
-v1.MapGet("/admin/scanners", async (HttpContext context, SqlStore store, SessionStore sessions, CancellationToken ct) =>
-{
-    await PrimaryAdmin(context, store, sessions, ct);
-    return Results.Ok(await store.AdminScanners(ct));
-});
-
-v1.MapPut("/admin/scanners/{id:int}", async (HttpContext context, int id, ScannerPermission input,
-    SqlStore store, SessionStore sessions, CancellationToken ct) =>
-{
-    await PrimaryAdmin(context, store, sessions, ct);
-    if (!await store.SetAdminScanner(id, input.Enabled, ct)) throw new ApiFailure(404, "Yönetici hesabı bulunamadı.");
-    return Results.NoContent();
-});
-
 v1.MapGet("/report", async (HttpContext context, int? employeeId, DateOnly? date,
     SqlStore store, SessionStore sessions, CancellationToken ct) =>
 {
@@ -218,13 +190,14 @@ v1.MapPost("/admin/employees", async (HttpContext context, EmployeeRequest input
     var role = input.Role?.Trim().ToUpperInvariant() ?? "PERSONEL";
     if (role is not ("PERSONEL" or "ADMIN")) throw new ApiFailure(400, "Hesap rolü geçersiz.");
     if (role == "ADMIN" && !owner.IsPrimaryAdmin) throw new ApiFailure(403, "Bu işlem için ana admin hesabı gerekir.");
-    if (role == "PERSONEL" && input.CanScan) throw new ApiFailure(400, "Okutma yetkisi yönetici hesabına verilebilir.");
+    // Older builds send canScan for this account option.
+    var enableAdminWork = role == "ADMIN" && (input.CanWork ?? input.CanScan);
     var employeeId = await store.CreateEmployee(
         Input.Required(input.EmployeeNumber, 30, "Personel numarası"),
         Input.Required(input.FullName, 150, "Ad soyad"),
         input.HireDate ?? throw new ApiFailure(400, "İşe giriş tarihini girin."),
         Input.Required(input.Username, 80, "Kullanıcı adı"),
-        Credentials.Hash(Input.NewPassword(input.TemporaryPassword)), role, input.CanScan, ct);
+        Credentials.Hash(Input.NewPassword(input.TemporaryPassword)), role, enableAdminWork, ct);
     return Results.Ok(new { employeeId });
 });
 
@@ -326,12 +299,6 @@ static byte[] ScanCode(ScanRequest input)
     return Credentials.Digest(qr[4..]);
 }
 
-static async Task PrimaryAdmin(HttpContext context, SqlStore store, SessionStore sessions, CancellationToken ct)
-{
-    var user = await Auth.Admin(context, store, sessions, ct);
-    if (!user.IsPrimaryAdmin) throw new ApiFailure(403, "Bu işlem için ana admin hesabı gerekir.");
-}
-
 static X509Certificate2? LoadCertificate(string? thumbprint)
 {
     if (string.IsNullOrWhiteSpace(thumbprint)) return null;
@@ -352,9 +319,8 @@ record QrRequest(string? Operation);
 record ScanRequest(string? Qr);
 record AdminPassword(string? Password);
 record EmployeeActive(bool? Active);
-record EmployeeRequest(string? EmployeeNumber, string? FullName, DateOnly? HireDate, string? Username, string? TemporaryPassword, string? Role = null, bool CanScan = false);
+record EmployeeRequest(string? EmployeeNumber, string? FullName, DateOnly? HireDate, string? Username, string? TemporaryPassword, string? Role = null, bool CanScan = false, bool? CanWork = null);
 record DeviceRequest(string? Name);
-record ScannerPermission(bool Enabled);
 record PersonalLeaveRequest(string? Type, DateOnly? StartDate, DateOnly? EndDate, string? Note);
 record LeaveRequest(int EmployeeId, string? Type, DateOnly? StartDate, DateOnly? EndDate, decimal? Days, bool? DeductAnnual, string? Note);
 record LeaveBalanceRequest(int EmployeeId, string? Type, decimal Days, string? Note);

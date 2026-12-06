@@ -150,20 +150,15 @@ function showQr(operation){
     }
     tick();
 }
-function scanner(useAdmin=false){
+function scanner(){
     const id=page("Personel QR okut",session?home:login);
-    const f=el("form"), key=useAdmin?null:input(f,"Okutucu eşleştirme anahtarı","device","password",sessionStorage.getItem("personelDevice")||"");
+    const f=el("form"), key=input(f,"Okutucu eşleştirme anahtarı","device","password",sessionStorage.getItem("personelDevice")||"");
     const video=el("video");video.setAttribute("playsinline","");video.muted=true;app.append(f,video);
     async function submit(qr){
-        let res;
-        if(useAdmin)res=await api("/admin/scan","POST",{qr});
-        else{
-            const device=key.value.trim();
-            if(!device)throw new Error("Okutucu anahtarını girin.");
-            sessionStorage.setItem("personelDevice",device);
-            res=await api("/scan","POST",{qr},device);
-        }
-        if(pageId===id)info(ops[res.operation]+" kaydedildi · "+res.employee);
+        const device=key.value.trim();
+        if(!device)throw new Error("Okutucu anahtarını girin.");
+        sessionStorage.setItem("personelDevice",device);
+        const res=await api("/scan","POST",{qr},device);        if(pageId===id)info(ops[res.operation]+" kaydedildi · "+res.employee);
     }
     async function scanFront(onResult,requireFront=false){
         if(!navigator.mediaDevices?.getUserMedia || !window.ZXing)throw new Error("Kamera için güvenilen HTTPS bağlantısı ve kamera izni gerekir.");
@@ -175,7 +170,7 @@ function scanner(useAdmin=false){
         });if(pageId!==id)reader.reset();}
         catch(error){reader.reset();if(camera===reader)camera=null;throw error;}
     }
-    if(!useAdmin)f.append(command("Tablet Anahtarı QR Kodunu Okut",()=>scanFront(value=>{
+    f.append(command("Tablet Anahtarı QR Kodunu Okut",()=>scanFront(value=>{
         const match=/^PTDEV1:([A-Za-z0-9_-]{43})$/.exec(value);
         if(!match || match[0]!==value)throw new Error("Yöneticinin oluşturduğu tablet anahtarı QR kodunu okutun.");
         sessionStorage.setItem("personelDevice",match[1]);
@@ -183,7 +178,7 @@ function scanner(useAdmin=false){
         info("Tablet anahtarı bu tarayıcı oturumu için kaydedildi.");
     },true)));
     f.append(command("Ön Kamerayı Aç",()=>{
-        if(!useAdmin&&!key.value.trim())throw new Error("Okutucu anahtarını girin.");
+        if(!key.value.trim())throw new Error("Okutucu anahtarını girin.");
         return scanFront(submit);
     },true));
     const code=input(f,"Barkod okuyucu veya QR metni","qr");code.required=false;
@@ -193,34 +188,9 @@ function scanner(useAdmin=false){
 function admin(){
     const id=page("Yönetim"), actions=el("div",undefined,"actions");
     actions.append(command("Kullanıcı Listesi ve Raporlar",employees,true),command("Performans Raporları",()=>performance(today())),command("Kullanıcı Oluştur",employee),
-        command("Okutucu Eşleştir",pair),command("Tablet Okutucu",scanner),command("Parolamı Değiştir",()=>changePassword()));
-    if(session.canManageAdmins)actions.append(command("Yönetici Okutma Yetkileri",adminScanners));
-    const scanAction=command("Giriş-Çıkış Okut",()=>scanner(true),true);
-    scanAction.hidden=!session.canScan;
-    actions.append(scanAction);
+        command("Okutucu Eşleştir",pair),command("Parolamı Değiştir",()=>changePassword()));
     app.append(actions);
     if(session.canWork)personalWork(id);
-    api("/admin/scanner-status").then(access=>{
-        if(pageId!==id||!session)return;
-        session.canScan=access.canScan;
-        scanAction.hidden=!access.canScan;
-        if(Boolean(session.canWork)!==Boolean(access.canWork)){
-            session.canWork=access.canWork;
-            admin();
-        }
-    }).catch(()=>{});
-}
-async function adminScanners(){
-    const id=page("Yönetici Okutma Yetkileri",admin);
-    const entries=await api("/admin/scanners");
-    if(pageId!==id)return;
-    for(const account of entries){
-        const entry=card(account.fullName,account.username+(account.enabled?" · Okutma açık":" · Okutma kapalı"));
-        entry.append(command(account.enabled?"Okutmayı Kapat":"Okutmayı Aç",async()=>{
-            await api("/admin/scanners/"+account.id,"PUT",{enabled:!account.enabled});
-            if(pageId===id)await adminScanners();
-        },!account.enabled));
-    }
 }
 function employeeActivity(person){
     if(!person.active)return "";
@@ -231,7 +201,9 @@ function employeeActivity(person){
     const start=person.breakStartedUtc||person.shiftStartedUtc;
     if(!start)return "";
     const minutes=Math.max(0,Math.floor((Date.now()-Date.parse(start))/60000));
-    return " ("+minutes+" dakikadır "+(person.breakStartedUtc?"molada":"mesaide")+")";
+    const hours=Math.floor(minutes/60), remainder=minutes%60;
+    const elapsed=!hours?minutes+" dakikadır":!remainder?hours+" saattir":hours+" saat "+remainder+" dakikadır";
+    return " ("+elapsed+" "+(person.breakStartedUtc?"molada":"mesaide")+")";
 }
 function employees(){
     const id=page("Personel listesi",admin), list=el("div"), check=el("input"), label=el("label");
@@ -252,21 +224,38 @@ function employees(){
                     "Personel no "+person.employeeNumber+" · "+role+(person.username?" · "+person.username:"")+(person.active?"":" · Pasif"),list);
                 if(person.pendingLeaveCount>0)entry.append(el("p","İzin onayı bekliyor","pending-leave"));
                 entry.append(el("p",person.online?"● Çevrimiçi":"● Çevrimdışı",person.online?"staff-online":"staff-offline"));
-                entry.append(command("Çalışma ve İzin Raporu",()=>report(person.id,person.firstPendingLeaveDate||today()),true));
-                if((person.role!=="ADMIN"||session.canManageAdmins)&&person.username!=="admin"){
-                    if(person.username)entry.append(command("Yeni Parola Belirle",()=>resetEmployeePassword(person)));
-                    entry.append(command(person.active?"Pasife Al":"Aktifleştir",async()=>{
-                        if(!confirm(person.fullName+(person.active?" pasife alınsın mı?":" aktifleştirilsin mi?")))return;
-                        await api("/admin/employees/"+person.id+"/active","PUT",{active:!person.active});
-                        await refresh();
-                    }));
-                }
+                const trigger=command(person.fullName+employeeActivity(person),()=>employeeMenu(person,refresh));
+                trigger.className="staff-menu-trigger";
+                trigger.setAttribute("aria-haspopup","dialog");
+                entry.firstElementChild.replaceWith(trigger);
             }
         }catch(error){if(pageId===id&&serial===request)info(error.message,true);}
         if(pageId===id&&serial===request)timer=setTimeout(refresh,15000);
     }
     check.onchange=()=>{showInactive=check.checked;clearTimeout(timer);refresh();};
     refresh();
+}
+
+function employeeMenu(person,refresh){
+    const modal=el("dialog",undefined,"staff-menu");
+    modal.setAttribute("aria-label",person.fullName+" işlemleri");
+    modal.append(el("h2",person.fullName));
+    function action(label,callback){
+        modal.append(command(label,()=>{modal.close();return callback();}));
+    }
+    action("Çalışma ve İzin Raporu",()=>report(person.id,person.firstPendingLeaveDate||today()));
+    if((person.role!=="ADMIN"||session.canManageAdmins)&&person.username!=="admin"){
+        if(person.username)action("Yeni Parola Belirle",()=>resetEmployeePassword(person));
+        action(person.active?"Pasife Al":"Aktifleştir",async()=>{
+            if(!confirm(person.fullName+(person.active?" pasife alınsın mı?":" aktifleştirilsin mi?")))return;
+            await api("/admin/employees/"+person.id+"/active","PUT",{active:!person.active});
+            await refresh();
+        });
+    }
+    modal.append(command("Kapat",()=>modal.close()));
+    modal.onclose=()=>modal.remove();
+    document.body.append(modal);
+    modal.showModal();
 }
 
 function resetEmployeePassword(person){
@@ -284,7 +273,7 @@ function resetEmployeePassword(person){
         ["Kullanıcı adı","username"],["Geçici parola","temporaryPassword","password"]],"Kullanıcıyı Kaydet",async data=>{
         const {adminRole,scan,...fields}=data;
         const role=adminRole==="on"?"ADMIN":"PERSONEL";
-        await api("/admin/employees","POST",{...fields,role,canScan:role==="ADMIN"&&scan==="on"});
+        await api("/admin/employees","POST",{...fields,role,canWork:role==="ADMIN"&&scan==="on"});
         await employees();
         info(role==="ADMIN"?"Yönetici hesabı oluşturuldu.":"Personel hesabı oluşturuldu.");
     });
@@ -294,7 +283,7 @@ function resetEmployeePassword(person){
         role.onchange=()=>{scan.disabled=!role.checked;if(scan.disabled)scan.checked=false;};
         const roleLabel=el("label"),scanLabel=el("label");
         roleLabel.append(role,document.createTextNode(" Yönetici hesabı"));
-        scanLabel.append(scan,document.createTextNode(" Giriş-çıkış okutabilsin"));
+        scanLabel.append(scan,document.createTextNode(" Kendi mesaisini ve molalarını kaydedebilsin"));
         f.insertBefore(roleLabel,f.lastElementChild); f.insertBefore(scanLabel,f.lastElementChild);
     }
 }function pair(){
@@ -368,23 +357,18 @@ async function performance(date){
         "\nNet çalışma "+duration(net)+" · Mola "+duration(breaks)+" · Açık mesai "+open);
     paragraph("Yeşil net çalışma süresini, turuncu mola süresini gösterir. Sürelere tamamlanan mesailer dahildir.");
     performancePie(app,"Aylık Toplam Net Çalışma Payı",people,"netSeconds","En çok net çalışan");
-    const dailyForm=el("form"),daily=el("div");
+    const calendar=el("div"),daily=el("div");
     const current=today();
-    const dayPicker=input(dailyForm,"Günlük Grafik Tarihi","chartDate","date",
-        current>=result.start&&current<=result.end?current:result.start);
-    dayPicker.min=result.start; dayPicker.max=result.end;
-    dailyForm.onsubmit=event=>event.preventDefault();
-    app.append(dailyForm,daily);
-    function drawDay(){
-        if(!dayPicker.validity.valid||!dayPicker.value)return;
-        daily.replaceChildren();
-        const chosen=days.find(day=>day.date===dayPicker.value), list=chosen?.breakdown||[];
+    const hasWork=date=>days.some(day=>day.date===date&&day.employees>0);
+    app.append(calendar,daily);
+    function drawDay(selected){
+        calendar.replaceChildren(monthCalendar(selected,hasWork,drawDay));
+        daily.replaceChildren(el("h2","Günlük Dağılım · "+displayDate(selected)));
+        const chosen=days.find(day=>day.date===selected), list=chosen?.breakdown||[];
         performancePie(daily,"Günlük Net Çalışma Payı",list,"netSeconds","En çok net çalışan");
         performancePie(daily,"Günlük Mola Payı",list,"breakSeconds","En çok mola yapan");
     }
-    dayPicker.onchange=drawDay;
-    drawDay();
-    function chart(title,rows,label,details){
+    drawDay(current>=result.start&&current<=result.end?current:result.start);    function chart(title,rows,label,details){
         app.append(el("h2",title));
         const max=rows.reduce((value,row)=>Math.max(value,row.netSeconds+row.breakSeconds),1);
         for(const row of rows){
@@ -411,22 +395,26 @@ function workedOn(shift,date,now){
     return turkeyDate(new Date(start))<=date&&date<=turkeyDate(new Date(Math.max(start,end-1)));
 }
 function workCalendar(employeeId,selected,shifts){
+    const now=Date.now(), select=date=>report(employeeId,date);
+    app.append(monthCalendar(selected,date=>shifts.some(shift=>workedOn(shift,date,now)),select,select));
+}
+function monthCalendar(selected,workedOnDay,select,changeMonth){
     const [year,month]=selected.split("-").map(Number), first=new Date(Date.UTC(year,month-1,1));
     const next=new Date(Date.UTC(year,month,1)), past=new Date(Date.UTC(year,month-2,1));
     const title=new Intl.DateTimeFormat("tr-TR",{timeZone:"UTC",year:"numeric",month:"long"}).format(first);
     const holder=el("section",undefined,"work-calendar"), controls=el("div",undefined,"calendar-controls");
-    const select=date=>report(employeeId,date);
-    controls.append(command("‹",()=>select(past.toISOString().slice(0,10))),el("strong",title),
-        command("›",()=>select(next.toISOString().slice(0,10))));
-    controls.firstChild.setAttribute("aria-label","Önceki ay");
-    controls.lastChild.setAttribute("aria-label","Sonraki ay");
-    const grid=el("div",undefined,"calendar-grid");
+    if(changeMonth){
+        const previous=command("<",()=>changeMonth(past.toISOString().slice(0,10)));
+        const following=command(">",()=>changeMonth(next.toISOString().slice(0,10)));
+        previous.setAttribute("aria-label","Önceki ay");
+        following.setAttribute("aria-label","Sonraki ay");
+        controls.append(previous,el("strong",title),following);
+    }else controls.append(el("strong",title));    const grid=el("div",undefined,"calendar-grid");
     for(const name of ["Pt","Sa","Ça","Pe","Cu","Ct","Pa"])grid.append(el("span",name));
     for(let blank=0;blank<(first.getUTCDay()+6)%7;blank++)grid.append(el("span"));
-    const now=Date.now();
     for(let day=1;day<=new Date(next.getTime()-86400000).getUTCDate();day++){
         const date=first.toISOString().slice(0,8)+String(day).padStart(2,"0");
-        const worked=shifts.some(shift=>workedOn(shift,date,now));
+        const worked=workedOnDay(date);
         const button=command(day+(worked?" •":""),()=>select(date),date===selected);
         if(worked)button.classList.add("worked");
         button.setAttribute("aria-pressed",String(date===selected));
@@ -434,7 +422,7 @@ function workCalendar(employeeId,selected,shifts){
         grid.append(button);
     }
     holder.append(controls,grid,el("p","• Mesai kaydı bulunan gün","muted"));
-    app.append(holder);
+    return holder;
 }
 async function report(employeeId,date){
     const manage=employeeId!==null&&session?.role==="ADMIN";

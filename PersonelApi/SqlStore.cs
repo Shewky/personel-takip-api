@@ -240,7 +240,7 @@ sealed class SqlStore(IConfiguration configuration)
     }
 
     public async Task<int> CreateEmployee(string number, string fullName, DateOnly hireDate,
-        string username, string hash, string role, bool canScan, CancellationToken ct)
+        string username, string hash, string role, bool enableAdminWork, CancellationToken ct)
     {
         await using var db = await Open(ct);
         await using var cmd = Command(db, """
@@ -253,9 +253,9 @@ sealed class SqlStore(IConfiguration configuration)
                 INSERT INTO personel.Kullanici (PersonelId, KullaniciAdi, ParolaOzeti, Rol)
                 VALUES (@id, @username, @hash, @role);
                 DECLARE @userId int = CONVERT(int, SCOPE_IDENTITY());
-                IF @canScan = 1
+                IF @adminWork = 1
                     INSERT INTO personel.OkutmaCihazi (CihazAdi, CihazTuru, AnahtarOzeti)
-                    VALUES (N'Yönetici hesabı #' + CONVERT(nvarchar(11), @userId), 'TABLET',
+                    VALUES (N'Yönetici mesai yetkisi #'  + CONVERT(nvarchar(11), @userId), 'TABLET',
                             HASHBYTES('SHA2_256', @scannerDomain + CONVERT(varchar(11), @userId)));
                 COMMIT TRANSACTION;
                 SELECT @id;
@@ -271,56 +271,9 @@ sealed class SqlStore(IConfiguration configuration)
         Add(cmd, "@username", SqlDbType.NVarChar, username, 80);
         Add(cmd, "@hash", SqlDbType.NVarChar, hash, 512);
         Add(cmd, "@role", SqlDbType.VarChar, role, 10);
-        Add(cmd, "@canScan", SqlDbType.Bit, canScan);
+        Add(cmd, "@adminWork", SqlDbType.Bit, enableAdminWork);
         Add(cmd, "@scannerDomain", SqlDbType.VarChar, Credentials.AdminScannerDomain, 64);
         return (int)(await cmd.ExecuteScalarAsync(ct) ?? throw new InvalidOperationException("Personel kaydedilmedi."));
-    }
-
-    public async Task<IReadOnlyList<AdminScanner>> AdminScanners(CancellationToken ct)
-    {
-        await using var db = await Open(ct);
-        await using var cmd = Command(db, """
-            SELECT k.KullaniciId, k.KullaniciAdi, p.AdSoyad,
-                   CAST(CASE WHEN d.Aktif = 1 THEN 1 ELSE 0 END AS bit)
-            FROM personel.Kullanici k
-            LEFT JOIN personel.Personel p ON k.PersonelId = p.PersonelId
-            LEFT JOIN personel.OkutmaCihazi d ON d.AnahtarOzeti = HASHBYTES('SHA2_256', @scannerDomain + CONVERT(varchar(11), k.KullaniciId))
-            WHERE k.Rol = 'ADMIN' AND k.Aktif = 1
-            ORDER BY k.KullaniciAdi;
-            """);
-        Add(cmd, "@scannerDomain", SqlDbType.VarChar, Credentials.AdminScannerDomain, 64);
-        await using var row = await cmd.ExecuteReaderAsync(ct);
-        var list = new List<AdminScanner>();
-        while (await row.ReadAsync(ct))
-            list.Add(new AdminScanner(row.GetInt32(0), row.GetString(1), row.IsDBNull(2) ? row.GetString(1) : row.GetString(2), row.GetBoolean(3)));
-        return list;
-    }
-
-    public async Task<bool> SetAdminScanner(int userId, bool enabled, CancellationToken ct)
-    {
-        await using var db = await Open(ct);
-        await using var cmd = Command(db, """
-            SET XACT_ABORT ON;
-            BEGIN TRANSACTION;
-            IF NOT EXISTS (SELECT 1 FROM personel.Kullanici WITH (HOLDLOCK)
-                WHERE KullaniciId = @id AND Rol = 'ADMIN' AND Aktif = 1)
-            BEGIN
-                ROLLBACK TRANSACTION;
-                SELECT CAST(0 AS bit);
-                RETURN;
-            END;
-            UPDATE personel.OkutmaCihazi WITH (UPDLOCK, HOLDLOCK) SET Aktif = @enabled
-            WHERE AnahtarOzeti = @digest;
-            IF @@ROWCOUNT = 0 AND @enabled = 1
-                INSERT INTO personel.OkutmaCihazi (CihazAdi, CihazTuru, AnahtarOzeti)
-                VALUES (N'Yönetici hesabı #' + CONVERT(nvarchar(11), @id), 'TABLET', @digest);
-            COMMIT TRANSACTION;
-            SELECT CAST(1 AS bit);
-            """);
-        Add(cmd, "@id", SqlDbType.Int, userId);
-        Add(cmd, "@enabled", SqlDbType.Bit, enabled);
-        Add(cmd, "@digest", SqlDbType.Binary, Credentials.AdminScannerDigest(userId), 32);
-        return await cmd.ExecuteScalarAsync(ct) is true;
     }
 
     public async Task<int> CreateTablet(string name, byte[] hash, CancellationToken ct)
@@ -586,7 +539,6 @@ sealed class SqlStore(IConfiguration configuration)
 }
 
 sealed record ScanResult(string Employee, string Operation);
-sealed record AdminScanner(int Id, string Username, string FullName, bool Enabled);
 sealed record EmployeeRow(int Id, string EmployeeNumber, string FullName, DateOnly HireDate, bool Active, string? Username, string? Role, int PendingLeaveCount, int PendingAnnualLeaveCount, DateOnly? FirstPendingLeaveDate, bool Online,
     DateTime? ShiftStartedUtc, DateTime? BreakStartedUtc, DateOnly? LeaveStartedDate, DateOnly? LeaveReturnDate);
 

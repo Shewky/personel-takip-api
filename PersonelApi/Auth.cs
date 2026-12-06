@@ -42,8 +42,6 @@ static class Credentials
     }
     // This domain is longer than a tablet token's 32 decoded bytes.
     internal const string AdminScannerDomain = "PersonelTakip/admin-session-scanner/v1/";
-    public static byte[] AdminScannerDigest(int userId) => SHA256.HashData(System.Text.Encoding.ASCII.GetBytes(
-        AdminScannerDomain + userId.ToString(System.Globalization.CultureInfo.InvariantCulture)));
 
     public static byte[] Digest(string token) => SHA256.HashData(WebEncoders.Base64UrlDecode(token));
 
@@ -149,8 +147,8 @@ static class Auth
     }
 }
 
-sealed record UserRow(int Id, int? EmployeeId, string PasswordHash, string Role, bool MustChange, bool Active, string Username = "", bool CanScan = false)
+sealed record UserRow(int Id, int? EmployeeId, string PasswordHash, string Role, bool MustChange, bool Active, string Username = "", bool AdminWorkEnabled = false)
 {
-    public bool CanWork => EmployeeId.HasValue && (Role == "PERSONEL" || CanScan);
+    public bool CanWork => EmployeeId.HasValue && (Role == "PERSONEL" || (Role == "ADMIN" && AdminWorkEnabled));
     public bool IsPrimaryAdmin => Role == "ADMIN" && Username.Equals("admin", StringComparison.Ordinal);
 }
