@@ -77,6 +77,7 @@ app.MapGet("/health", async (SqlStore store, CancellationToken ct) =>
 });
 
 var v1 = app.MapGroup("/v1");
+Messaging.Map(v1);
 v1.MapPost("/login", async (LoginRequest input, SqlStore store, SessionStore sessions, CancellationToken ct) =>
 {
     var name = Input.Required(input.Username, 80, "Kullanıcı adı");
@@ -87,7 +88,7 @@ v1.MapPost("/login", async (LoginRequest input, SqlStore store, SessionStore ses
     var session = sessions.Create(user);
     return Results.Ok(new { token = session.Token, expiresUtc = session.Expiry, user.Role,
         user.EmployeeId, passwordChangeRequired = user.MustChange,
-        canManageAdmins = user.IsPrimaryAdmin, canWork = user.CanWork });
+        canManageAdmins = user.IsPrimaryAdmin, canCreateAdmins = user.Role == "ADMIN", canWork = user.CanWork });
 }).RequireRateLimiting("login");
 
 v1.MapPost("/presence", async (HttpContext context, SqlStore store, SessionStore sessions, CancellationToken ct) =>
@@ -158,10 +159,10 @@ v1.MapGet("/report", async (HttpContext context, int? employeeId, DateOnly? date
     return Results.Ok(await store.Report(target.Value, date ?? ReportPeriods.Today, ct));
 });
 
-v1.MapGet("/admin/employees", async (HttpContext context, bool? includeInactive, SqlStore store, SessionStore sessions, CancellationToken ct) =>
+v1.MapGet("/admin/employees", async (HttpContext context, bool? includeInactive, string? sort, SqlStore store, SessionStore sessions, CancellationToken ct) =>
 {
     await Auth.Admin(context, store, sessions, ct);
-    return Results.Ok(await store.Employees(includeInactive == true, sessions.OnlineUsers(), ct));
+    return Results.Ok(await store.Employees(includeInactive == true, sessions.OnlineUsers(), sort, ct));
 });
 
 v1.MapPut("/admin/employees/{id:int}/password", async (HttpContext context, int id, AdminPassword input, SqlStore store,
@@ -186,10 +187,9 @@ v1.MapPut("/admin/employees/{id:int}/active", async (HttpContext context, int id
 v1.MapPost("/admin/employees", async (HttpContext context, EmployeeRequest input,
     SqlStore store, SessionStore sessions, CancellationToken ct) =>
 {
-    var owner = await Auth.Admin(context, store, sessions, ct);
+    await Auth.Admin(context, store, sessions, ct);
     var role = input.Role?.Trim().ToUpperInvariant() ?? "PERSONEL";
     if (role is not ("PERSONEL" or "ADMIN")) throw new ApiFailure(400, "Hesap rolü geçersiz.");
-    if (role == "ADMIN" && !owner.IsPrimaryAdmin) throw new ApiFailure(403, "Bu işlem için ana admin hesabı gerekir.");
     // Older builds send canScan for this account option.
     var enableAdminWork = role == "ADMIN" && (input.CanWork ?? input.CanScan);
     var employeeId = await store.CreateEmployee(
@@ -197,7 +197,7 @@ v1.MapPost("/admin/employees", async (HttpContext context, EmployeeRequest input
         Input.Required(input.FullName, 150, "Ad soyad"),
         input.HireDate ?? throw new ApiFailure(400, "İşe giriş tarihini girin."),
         Input.Required(input.Username, 80, "Kullanıcı adı"),
-        Credentials.Hash(Input.NewPassword(input.TemporaryPassword)), role, enableAdminWork, ct);
+        Credentials.Hash(Input.NewPassword(input.TemporaryPassword)), role, enableAdminWork, Messaging.Duty(input.Duty), ct);
     return Results.Ok(new { employeeId });
 });
 
@@ -319,7 +319,7 @@ record QrRequest(string? Operation);
 record ScanRequest(string? Qr);
 record AdminPassword(string? Password);
 record EmployeeActive(bool? Active);
-record EmployeeRequest(string? EmployeeNumber, string? FullName, DateOnly? HireDate, string? Username, string? TemporaryPassword, string? Role = null, bool CanScan = false, bool? CanWork = null);
+record EmployeeRequest(string? EmployeeNumber, string? FullName, DateOnly? HireDate, string? Username, string? TemporaryPassword, string? Role = null, bool CanScan = false, bool? CanWork = null, string? Duty = null);
 record DeviceRequest(string? Name);
 record PersonalLeaveRequest(string? Type, DateOnly? StartDate, DateOnly? EndDate, string? Note);
 record LeaveRequest(int EmployeeId, string? Type, DateOnly? StartDate, DateOnly? EndDate, decimal? Days, bool? DeductAnnual, string? Note);

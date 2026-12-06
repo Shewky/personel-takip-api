@@ -12,11 +12,17 @@ const duration=seconds=>{const m=Math.max(0,Math.floor(Number(seconds||0)/60));r
 const diff=(a,b)=>a?Math.max(0,(new Date(b||Date.now())-new Date(a))/1000):0;
 function info(text="",bad=false){banner.textContent=text;banner.className=bad?"error":"";}
 function command(label,fn,primary=false){const b=el("button",label,primary?"primary":"");b.type="button";b.onclick=()=>Promise.resolve().then(fn).catch(err=>info(err.message,true));return b;}
-let showInactive=false, presencePending=false;
+let showInactive=false, presencePending=false, employeeSort="name", unreadMessages=0;
 async function markPresence(){
     if(!session||document.hidden||presencePending)return;
     presencePending=true;
-    try{await api("/presence","POST");}catch{}finally{presencePending=false;}
+    try{
+        await api("/presence","POST");
+        const current=session;
+        if(!current||current.passwordChangeRequired)return;
+        const result=await api("/messages/unread");
+        if(session===current){unreadMessages=result.count;refreshMailboxBadge();}
+    }catch{}finally{presencePending=false;}
 }
 setInterval(markPresence,15000);
 document.addEventListener("visibilitychange",markPresence);
@@ -24,6 +30,10 @@ function page(title,back){
     pageId++; clearTimeout(timer); if(camera){camera.reset();camera=null;}
     app.replaceChildren(el("h1",title)); nav.replaceChildren(); info();
     if(back)nav.append(command("Geri",back));
+    if(session&&!session.passwordChangeRequired){
+        const mailbox=command("✉",()=>messages(false));
+        mailbox.id="mailbox";nav.append(mailbox);refreshMailboxBadge();
+    }
     if(session)nav.append(command("Oturumu kapat",signOut));
     return pageId;
 }
@@ -66,7 +76,7 @@ function login(){
     page("Personel girişi");
     form([["Kullanıcı adı","username"],["Parola","password","password"]],"Giriş Yap",async data=>{
         session=await api("/login","POST",data,"");
-        showInactive=false;
+        showInactive=false;employeeSort="name";unreadMessages=0;
         markPresence();
         if(session.passwordChangeRequired)changePassword(true);else home();
     });
@@ -209,12 +219,14 @@ function employees(){
     const id=page("Personel listesi",admin), list=el("div"), check=el("input"), label=el("label");
     check.type="checkbox";check.checked=showInactive;
     label.append(check,document.createTextNode(" Pasif kullanıcıları gör"));
-    app.append(label,list);
+    const filters=el("div"), sort=input(filters,"Sırala","sort","select",employeeSort,
+        [["name","İsme göre"],["leave","İzni yaklaşanlar"],["duty","Göreve göre"]]);
+    app.append(filters,label,list);
     let serial=0;
     async function refresh(){
         const request=++serial;
         try{
-            const rows=await api("/admin/employees?includeInactive="+showInactive);
+            const rows=await api("/admin/employees?includeInactive="+showInactive+"&sort="+employeeSort);
             if(pageId!==id||serial!==request)return;
             list.replaceChildren();
             if(!rows.length)paragraph("Gösterilecek personel kaydı yok.",list);
@@ -222,6 +234,8 @@ function employees(){
                 const role={ADMIN:"Yönetici",PERSONEL:"Personel"}[person.role]||"Hesap yok";
                 const entry=card(person.fullName+employeeActivity(person),
                     "Personel no "+person.employeeNumber+" · "+role+(person.username?" · "+person.username:"")+(person.active?"":" · Pasif"),list);
+                if(person.duty)entry.append(el("p","Görev · "+person.duty));
+                if(person.upcomingLeaveDate)entry.append(el("p","Yaklaşan izin · "+displayDate(person.upcomingLeaveDate)));
                 if(person.pendingLeaveCount>0)entry.append(el("p","İzin onayı bekliyor","pending-leave"));
                 entry.append(el("p",person.online?"● Çevrimiçi":"● Çevrimdışı",person.online?"staff-online":"staff-offline"));
                 const trigger=command(person.fullName+employeeActivity(person),()=>employeeMenu(person,refresh));
@@ -233,6 +247,7 @@ function employees(){
         if(pageId===id&&serial===request)timer=setTimeout(refresh,15000);
     }
     check.onchange=()=>{showInactive=check.checked;clearTimeout(timer);refresh();};
+    sort.onchange=()=>{employeeSort=sort.value;clearTimeout(timer);refresh();};
     refresh();
 }
 
@@ -244,6 +259,13 @@ function employeeMenu(person,refresh){
         modal.append(command(label,()=>{modal.close();return callback();}));
     }
     action("Çalışma ve İzin Raporu",()=>report(person.id,person.firstPendingLeaveDate||today()));
+    action("Görevi Düzenle",()=>{
+        page("Görevi Düzenle",employees);paragraph(person.fullName);
+        const fields=form([["Görev","duty","text",person.duty||""]],"Kaydet",async data=>{
+            await api("/admin/employees/"+person.id+"/duty","PUT",data);employees();
+        });
+        fields.elements.duty.maxLength=120;fields.elements.duty.required=false;
+    });
     if((person.role!=="ADMIN"||session.canManageAdmins)&&person.username!=="admin"){
         if(person.username)action("Yeni Parola Belirle",()=>resetEmployeePassword(person));
         action(person.active?"Pasife Al":"Aktifleştir",async()=>{
@@ -269,7 +291,7 @@ function resetEmployeePassword(person){
     });
 }function employee(){
     page("Kullanıcı oluştur",admin);
-    const f=form([["Personel numarası","employeeNumber"],["Ad soyad","fullName"],["İşe giriş tarihi","hireDate","date",today()],
+    const f=form([["Personel numarası","employeeNumber"],["Ad soyad","fullName"],["Görev","duty"],["İşe giriş tarihi","hireDate","date",today()],
         ["Kullanıcı adı","username"],["Geçici parola","temporaryPassword","password"]],"Kullanıcıyı Kaydet",async data=>{
         const {adminRole,scan,...fields}=data;
         const role=adminRole==="on"?"ADMIN":"PERSONEL";
@@ -277,7 +299,8 @@ function resetEmployeePassword(person){
         await employees();
         info(role==="ADMIN"?"Yönetici hesabı oluşturuldu.":"Personel hesabı oluşturuldu.");
     });
-    if(session.canManageAdmins){
+    f.elements.duty.required=false;f.elements.duty.maxLength=120;
+    if(session.canCreateAdmins??session.canManageAdmins){
         const role=el("input"), scan=el("input");
         role.type=scan.type="checkbox";role.name="adminRole";scan.name="scan";scan.disabled=true;
         role.onchange=()=>{scan.disabled=!role.checked;if(scan.disabled)scan.checked=false;};
@@ -286,7 +309,75 @@ function resetEmployeePassword(person){
         scanLabel.append(scan,document.createTextNode(" Kendi mesaisini ve molalarını kaydedebilsin"));
         f.insertBefore(roleLabel,f.lastElementChild); f.insertBefore(scanLabel,f.lastElementChild);
     }
-}function pair(){
+}function refreshMailboxBadge(){
+    const button=document.getElementById("mailbox");
+    if(!button)return;
+    button.setAttribute("aria-label",unreadMessages?"Mesaj Kutusu, "+unreadMessages+" okunmamış mesaj":"Mesaj Kutusu");
+    button.replaceChildren(document.createTextNode("✉"));
+    if(unreadMessages>0)button.append(el("span",unreadMessages,"message-badge"));
+}
+async function messages(sent,before){
+    const id=page(sent?"Gönderilen Mesajlar":"Mesaj Kutusu",home);
+    if(session.role==="ADMIN"){
+        app.append(command("Yeni Mesaj",composeMessage,true),command(sent?"Gelen Mesajlar":"Gönderilen Mesajlar",()=>messages(!sent)));
+    }
+    if(before)app.append(command("En Yeni Mesajlar",()=>messages(sent)));
+    const rows=await api((sent?"/admin/messages":"/messages")+(before?"?before="+before:""));
+    if(pageId!==id)return;
+    if(!rows.length)paragraph("Gösterilecek mesaj yok.");
+    for(const entry of rows){
+        const item=card((!sent&&!entry.readUtc?"● ":"")+entry.subject,(sent?"":entry.sender+" · ")+time(entry.sentUtc));
+        item.append(command("Mesajı Aç",()=>openMessage(entry,sent,before)));
+    }
+    if(rows.length===50)app.append(command("Daha Eski Mesajlar",()=>messages(sent,rows[49].id)));
+}
+async function openMessage(entry,sent,before){
+    const current=pageId, path=(sent?"/admin/messages/":"/messages/")+entry.id;
+    if(!sent){
+        await api(path+"/read","POST");
+        if(pageId!==current)return;
+        if(!entry.readUtc)unreadMessages=Math.max(0,unreadMessages-1);
+    }
+    const id=page(entry.subject,()=>messages(sent,before));
+    card((sent?"":entry.sender+" · ")+time(entry.sentUtc),entry.body);
+    app.append(command(sent?"Mesajı Herkesten Sil":"Mesajı Sil",async()=>{
+        if(!confirm(sent?"Mesaj tüm alıcıların kutusundan kaldırılsın mı?":"Mesaj kutunuzdan kaldırılsın mı?"))return;
+        await api(path,"DELETE");await messages(sent,before);
+    }));
+    if(sent){
+        const receipts=await api(path+"/receipts");
+        if(pageId!==id)return;
+        app.append(el("h2","Alıcılar ve Okundu Bilgisi"));
+        for(const receiver of receipts)
+            card(receiver.fullName,receiver.username+" · "+(receiver.readUtc?"Okundu · "+time(receiver.readUtc):"Okunmadı"));
+    }
+}
+async function composeMessage(){
+    const id=page("Yeni Mesaj",()=>messages(true)), recipients=await api("/admin/messages/recipients");
+    if(pageId!==id)return;
+    const f=form([["Alıcı türü","audience","select","all",[["all","Toplu mesaj"],["one","Bireysel mesaj"]]],
+        ["Alıcı","recipientId","select","",recipients.map(p=>[String(p.id),p.fullName+" · "+p.username])],
+        ["Konu","subject"]],"Gönder",async data=>{
+        const body=f.elements.body.value;
+        if(!body.trim()||!data.subject.trim()||(data.audience==="one"&&!data.recipientId))throw new Error("Alıcı, konu ve mesajı kontrol edin.");
+        const result=await api("/admin/messages","POST",{subject:data.subject,body,audience:data.audience,
+            recipientId:data.audience==="one"?Number(data.recipientId):null,includeAdmins:data.includeAdmins==="on"});
+        await messages(true);info(result.recipientCount+" alıcıya mesaj gönderildi.");
+    });
+    f.elements.subject.maxLength=120;
+    const label=el("label"), admins=el("input"), body=el("textarea"), bodyLabel=el("label","Mesaj");
+    admins.type="checkbox";admins.name="includeAdmins";label.append(admins,document.createTextNode(" Yöneticileri dahil et"));
+    body.name="body";body.maxLength=3000;body.rows=5;body.required=true;bodyLabel.append(body);
+    f.insertBefore(label,f.lastElementChild);f.insertBefore(bodyLabel,f.lastElementChild);
+    const recipient=f.elements.recipientId, caption=recipient.previousElementSibling;
+    function audience(){
+        const individual=f.elements.audience.value==="one";
+        recipient.hidden=!individual;recipient.required=individual;label.hidden=individual;
+        if(caption)caption.hidden=!individual;
+    }
+    f.elements.audience.onchange=audience;audience();
+}
+function pair(){
     const id=page("Okutucu eşleştir",admin);let pairingCard;
     form([["Okutucu adı","name"]],"Eşleştirme Anahtarı Oluştur",async data=>{
         const res=await api("/admin/devices","POST",data);

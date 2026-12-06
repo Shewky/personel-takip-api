@@ -3,7 +3,7 @@ using System.Security.Cryptography;
 using System.Text;
 using Microsoft.Data.SqlClient;
 
-sealed class SqlStore(IConfiguration configuration)
+sealed partial class SqlStore(IConfiguration configuration)
 {
     private readonly string configPath = Path.GetFullPath(configuration["config"] ?? "config.ini", AppContext.BaseDirectory);
     private static readonly string ScanSql = LoadScanSql();
@@ -74,6 +74,9 @@ sealed class SqlStore(IConfiguration configuration)
                 AND OBJECT_ID(N'personel.Mola', N'U') IS NOT NULL
                 AND OBJECT_ID(N'personel.Izin', N'U') IS NOT NULL
                 AND OBJECT_ID(N'personel.YillikIzinHareketi', N'U') IS NOT NULL
+                AND OBJECT_ID(N'personel.Mesaj', N'U') IS NOT NULL
+                AND OBJECT_ID(N'personel.MesajAlici', N'U') IS NOT NULL
+                AND COL_LENGTH(N'personel.Personel', N'Gorev') IS NOT NULL
                 THEN 1 ELSE 0 END;
             """);
         return (int)(await cmd.ExecuteScalarAsync(ct) ?? 0) == 1;
@@ -144,13 +147,13 @@ sealed class SqlStore(IConfiguration configuration)
         return new ScanResult(reader.GetString(0), reader.GetString(1));
     }
 
-    public async Task<IReadOnlyList<EmployeeRow>> Employees(bool includeInactive, HashSet<int> onlineUsers, CancellationToken ct)
+    public async Task<IReadOnlyList<EmployeeRow>> Employees(bool includeInactive, HashSet<int> onlineUsers, string? sort, CancellationToken ct)
     {
         await using var db = await Open(ct);
         await using var cmd = Command(db, """
             SELECT p.PersonelId, p.PersonelNo, p.AdSoyad, p.IseGirisTarihi, p.Aktif, k.KullaniciAdi, k.Rol,
                    pending.Total, pending.Annual, pending.FirstDate, k.KullaniciId,
-                   m.GirisUtc, b.BaslangicUtc, absence.BaslangicTarihi, absence.BitisTarihi
+                   m.GirisUtc, b.BaslangicUtc, absence.BaslangicTarihi, absence.BitisTarihi, p.Gorev, upcoming.FirstDate
             FROM personel.Personel p LEFT JOIN personel.Kullanici k ON k.PersonelId = p.PersonelId
             OUTER APPLY (
                 SELECT COUNT(*) AS Total, COUNT(CASE WHEN i.IzinTuru = 'YILLIK' THEN 1 END) AS Annual,
@@ -165,10 +168,20 @@ sealed class SqlStore(IConfiguration configuration)
                 AND @today BETWEEN i.BaslangicTarihi AND i.BitisTarihi
                 ORDER BY i.BaslangicTarihi, i.BitisTarihi DESC, i.IzinId
             ) absence
+            OUTER APPLY (
+                SELECT MIN(i.BaslangicTarihi) FirstDate
+                FROM personel.Izin i WHERE i.PersonelId = p.PersonelId AND i.Durum = 'ONAYLI'
+                AND i.BaslangicTarihi >= @today
+            ) upcoming
             WHERE @includeInactive = 1 OR p.Aktif = 1
-            ORDER BY p.AdSoyad, p.PersonelId;
+            ORDER BY CASE WHEN @sort = 'leave' AND upcoming.FirstDate IS NULL THEN 1 ELSE 0 END,
+                CASE WHEN @sort = 'leave' THEN upcoming.FirstDate END,
+                CASE WHEN @sort = 'duty' AND p.Gorev IS NULL THEN 1 ELSE 0 END,
+                CASE WHEN @sort = 'duty' THEN p.Gorev END COLLATE Turkish_100_CI_AS,
+                p.AdSoyad COLLATE Turkish_100_CI_AS, p.PersonelId;
             """);
         Add(cmd, "@includeInactive", SqlDbType.Bit, includeInactive);
+        Add(cmd, "@sort", SqlDbType.VarChar, sort is "duty" or "leave" ? sort : "name", 8);
         Add(cmd, "@today", SqlDbType.Date, ReportPeriods.Today.ToDateTime(TimeOnly.MinValue));
         await using var reader = await cmd.ExecuteReaderAsync(ct);
         var list = new List<EmployeeRow>();
@@ -181,7 +194,9 @@ sealed class SqlStore(IConfiguration configuration)
                 reader.GetBoolean(4) && !reader.IsDBNull(10) && onlineUsers.Contains(reader.GetInt32(10)),
                 ReadOptionalUtc(reader, 11), ReadOptionalUtc(reader, 12),
                 reader.IsDBNull(13) ? null : DateOnly.FromDateTime(reader.GetDateTime(13)),
-                reader.IsDBNull(14) || reader.GetDateTime(14).Date == DateTime.MaxValue.Date ? null : DateOnly.FromDateTime(reader.GetDateTime(14)).AddDays(1)));
+                reader.IsDBNull(14) || reader.GetDateTime(14).Date == DateTime.MaxValue.Date ? null : DateOnly.FromDateTime(reader.GetDateTime(14)).AddDays(1),
+                reader.IsDBNull(15) ? null : reader.GetString(15),
+                reader.IsDBNull(16) ? null : DateOnly.FromDateTime(reader.GetDateTime(16))));
         return list;
     }
 
@@ -240,15 +255,15 @@ sealed class SqlStore(IConfiguration configuration)
     }
 
     public async Task<int> CreateEmployee(string number, string fullName, DateOnly hireDate,
-        string username, string hash, string role, bool enableAdminWork, CancellationToken ct)
+        string username, string hash, string role, bool enableAdminWork, string? duty, CancellationToken ct)
     {
         await using var db = await Open(ct);
         await using var cmd = Command(db, """
             SET XACT_ABORT ON;
             BEGIN TRY
                 BEGIN TRANSACTION;
-                INSERT INTO personel.Personel (PersonelNo, AdSoyad, IseGirisTarihi)
-                VALUES (@number, @name, @date);
+                INSERT INTO personel.Personel (PersonelNo, AdSoyad, IseGirisTarihi, Gorev)
+                VALUES (@number, @name, @date, @duty);
                 DECLARE @id int = CONVERT(int, SCOPE_IDENTITY());
                 INSERT INTO personel.Kullanici (PersonelId, KullaniciAdi, ParolaOzeti, Rol)
                 VALUES (@id, @username, @hash, @role);
@@ -266,6 +281,7 @@ sealed class SqlStore(IConfiguration configuration)
             END CATCH;
             """);
         Add(cmd, "@number", SqlDbType.NVarChar, number, 30);
+        Add(cmd, "@duty", SqlDbType.NVarChar, (object?)duty ?? DBNull.Value, 120);
         Add(cmd, "@name", SqlDbType.NVarChar, fullName, 150);
         Add(cmd, "@date", SqlDbType.Date, hireDate.ToDateTime(TimeOnly.MinValue));
         Add(cmd, "@username", SqlDbType.NVarChar, username, 80);
@@ -540,7 +556,7 @@ sealed class SqlStore(IConfiguration configuration)
 
 sealed record ScanResult(string Employee, string Operation);
 sealed record EmployeeRow(int Id, string EmployeeNumber, string FullName, DateOnly HireDate, bool Active, string? Username, string? Role, int PendingLeaveCount, int PendingAnnualLeaveCount, DateOnly? FirstPendingLeaveDate, bool Online,
-    DateTime? ShiftStartedUtc, DateTime? BreakStartedUtc, DateOnly? LeaveStartedDate, DateOnly? LeaveReturnDate);
+    DateTime? ShiftStartedUtc, DateTime? BreakStartedUtc, DateOnly? LeaveStartedDate, DateOnly? LeaveReturnDate, string? Duty, DateOnly? UpcomingLeaveDate);
 
 sealed record StaffDashboard(string FullName, string State, DateTime? StartUtc, DateTime? EndUtc,
     DateTime? BreakStartUtc, long GrossSeconds, long BreakSeconds, long NetSeconds, string[] AllowedOperations, int ShiftNumber = 0)
