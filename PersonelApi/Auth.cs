@@ -77,7 +77,7 @@ static class Credentials
     }
 }
 
-sealed record Session(int UserId, string PasswordHash, DateTimeOffset Expiry);
+sealed record Session(int UserId, string PasswordHash, DateTimeOffset Expiry, DateTimeOffset SeenAt);
 
 sealed class SessionStore
 {
@@ -90,7 +90,7 @@ sealed class SessionStore
         if (sessions.Count >= 4096) throw new ApiFailure(503, "Oturum sınırına ulaşıldı.");
         var token = Credentials.NewToken();
         var expiry = now.AddHours(12);
-        sessions[Key(token)] = new Session(user.Id, user.PasswordHash, expiry);
+        sessions[Key(token)] = new Session(user.Id, user.PasswordHash, expiry, now);
         return (token, expiry);
     }
     public Session Get(string token)
@@ -100,6 +100,23 @@ sealed class SessionStore
             throw new ApiFailure(401, "Oturum geçersiz. Yeniden giriş yapın.");
         return session;
     }
+    public void MarkPresent(string token)
+    {
+        if (!Credentials.IsToken(token)) return;
+        var key = Key(token);
+        var now = DateTimeOffset.UtcNow;
+        if (sessions.TryGetValue(key, out var current) && current.Expiry > now)
+            sessions.TryUpdate(key, current with { SeenAt = now }, current);
+    }
+
+    public HashSet<int> OnlineUsers()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var cutoff = now.AddSeconds(-45);
+        return sessions.Values.Where(session => session.Expiry > now && session.SeenAt >= cutoff)
+            .Select(session => session.UserId).ToHashSet();
+    }
+
     public void Remove(string token)
     {
         if (Credentials.IsToken(token)) sessions.TryRemove(Key(token), out _);
@@ -134,5 +151,6 @@ static class Auth
 
 sealed record UserRow(int Id, int? EmployeeId, string PasswordHash, string Role, bool MustChange, bool Active, string Username = "", bool CanScan = false)
 {
+    public bool CanWork => EmployeeId.HasValue && (Role == "PERSONEL" || CanScan);
     public bool IsPrimaryAdmin => Role == "ADMIN" && Username.Equals("admin", StringComparison.Ordinal);
 }

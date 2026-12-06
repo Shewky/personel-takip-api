@@ -12,6 +12,14 @@ const duration=seconds=>{const m=Math.max(0,Math.floor(Number(seconds||0)/60));r
 const diff=(a,b)=>a?Math.max(0,(new Date(b||Date.now())-new Date(a))/1000):0;
 function info(text="",bad=false){banner.textContent=text;banner.className=bad?"error":"";}
 function command(label,fn,primary=false){const b=el("button",label,primary?"primary":"");b.type="button";b.onclick=()=>Promise.resolve().then(fn).catch(err=>info(err.message,true));return b;}
+let showInactive=false, presencePending=false;
+async function markPresence(){
+    if(!session||document.hidden||presencePending)return;
+    presencePending=true;
+    try{await api("/presence","POST");}catch{}finally{presencePending=false;}
+}
+setInterval(markPresence,15000);
+document.addEventListener("visibilitychange",markPresence);
 function page(title,back){
     pageId++; clearTimeout(timer); if(camera){camera.reset();camera=null;}
     app.replaceChildren(el("h1",title)); nav.replaceChildren(); info();
@@ -58,6 +66,8 @@ function login(){
     page("Personel girişi");
     form([["Kullanıcı adı","username"],["Parola","password","password"]],"Giriş Yap",async data=>{
         session=await api("/login","POST",data,"");
+        showInactive=false;
+        markPresence();
         if(session.passwordChangeRequired)changePassword(true);else home();
     });
     app.append(command("Kamera ile Personel QR Okut",scanner));
@@ -80,8 +90,13 @@ function home(){
     if(!session){login();return;}
     if(session.passwordChangeRequired){changePassword(true);return;}
     if(session.role==="ADMIN"){admin();return;}
-    const id=page("Personel Takip"), status=el("div"), actions=el("div",undefined,"actions");
-    app.append(status,actions,command("Çalışma ve İzin Kayıtlarım",()=>report(null,today())),command("Parolamı Değiştir",()=>changePassword()));
+    const id=page("Personel Takip");
+    personalWork(id);
+    app.append(command("Parolamı Değiştir",()=>changePassword()));
+}
+function personalWork(id){
+    const status=el("div"), actions=el("div",undefined,"actions");
+    app.append(status,actions,command("Çalışma ve İzin Kayıtlarım",()=>report(null,today())));
     async function refresh(){
         if(pageId!==id)return;
         try{
@@ -184,10 +199,15 @@ function admin(){
     scanAction.hidden=!session.canScan;
     actions.append(scanAction);
     app.append(actions);
+    if(session.canWork)personalWork(id);
     api("/admin/scanner-status").then(access=>{
         if(pageId!==id||!session)return;
         session.canScan=access.canScan;
         scanAction.hidden=!access.canScan;
+        if(Boolean(session.canWork)!==Boolean(access.canWork)){
+            session.canWork=access.canWork;
+            admin();
+        }
     }).catch(()=>{});
 }
 async function adminScanners(){
@@ -202,23 +222,63 @@ async function adminScanners(){
         },!account.enabled));
     }
 }
-async function employees(){
-    const id=page("Personel listesi",admin),rows=await api("/admin/employees");
-    if(pageId!==id)return;
-    if(!rows.length)paragraph("Henüz personel kaydı yok.");
-    for(const person of rows){
-        const role={ADMIN:"Yönetici",PERSONEL:"Personel"}[person.role]||"Hesap yok";
-        let details="Personel no "+person.employeeNumber+" · "+role;
-        if(person.pendingLeaveCount>0){
-            details+="\nİzin onayı bekliyor · "+person.pendingLeaveCount+" talep";
-            if(person.pendingAnnualLeaveCount)details+=" · "+person.pendingAnnualLeaveCount+" yıllık izin";
-        }
-        const c=card(person.fullName,details);
-        c.append(command("Çalışma ve İzin Raporu",()=>report(person.id,today()),true));
-        if(person.firstPendingLeaveDate)c.append(command("Bekleyen İzne Git",()=>report(person.id,person.firstPendingLeaveDate)));
+function employeeActivity(person){
+    if(!person.active)return "";
+    if(person.leaveStartedDate&&person.leaveReturnDate){
+        const days=Math.max(1,(Date.parse(today())-Date.parse(person.leaveStartedDate))/86400000+1);
+        return " ("+days+" gündür izinde · Dönüş "+displayDate(person.leaveReturnDate).replaceAll(".","-")+")";
     }
+    const start=person.breakStartedUtc||person.shiftStartedUtc;
+    if(!start)return "";
+    const minutes=Math.max(0,Math.floor((Date.now()-Date.parse(start))/60000));
+    return " ("+minutes+" dakikadır "+(person.breakStartedUtc?"molada":"mesaide")+")";
 }
-function employee(){
+function employees(){
+    const id=page("Personel listesi",admin), list=el("div"), check=el("input"), label=el("label");
+    check.type="checkbox";check.checked=showInactive;
+    label.append(check,document.createTextNode(" Pasif kullanıcıları gör"));
+    app.append(label,list);
+    let serial=0;
+    async function refresh(){
+        const request=++serial;
+        try{
+            const rows=await api("/admin/employees?includeInactive="+showInactive);
+            if(pageId!==id||serial!==request)return;
+            list.replaceChildren();
+            if(!rows.length)paragraph("Gösterilecek personel kaydı yok.",list);
+            for(const person of rows){
+                const role={ADMIN:"Yönetici",PERSONEL:"Personel"}[person.role]||"Hesap yok";
+                const entry=card(person.fullName+employeeActivity(person),
+                    "Personel no "+person.employeeNumber+" · "+role+(person.username?" · "+person.username:"")+(person.active?"":" · Pasif"),list);
+                if(person.pendingLeaveCount>0)entry.append(el("p","İzin onayı bekliyor","pending-leave"));
+                entry.append(el("p",person.online?"● Çevrimiçi":"● Çevrimdışı",person.online?"staff-online":"staff-offline"));
+                entry.append(command("Çalışma ve İzin Raporu",()=>report(person.id,person.firstPendingLeaveDate||today()),true));
+                if((person.role!=="ADMIN"||session.canManageAdmins)&&person.username!=="admin"){
+                    if(person.username)entry.append(command("Yeni Parola Belirle",()=>resetEmployeePassword(person)));
+                    entry.append(command(person.active?"Pasife Al":"Aktifleştir",async()=>{
+                        if(!confirm(person.fullName+(person.active?" pasife alınsın mı?":" aktifleştirilsin mi?")))return;
+                        await api("/admin/employees/"+person.id+"/active","PUT",{active:!person.active});
+                        await refresh();
+                    }));
+                }
+            }
+        }catch(error){if(pageId===id&&serial===request)info(error.message,true);}
+        if(pageId===id&&serial===request)timer=setTimeout(refresh,15000);
+    }
+    check.onchange=()=>{showInactive=check.checked;clearTimeout(timer);refresh();};
+    refresh();
+}
+
+function resetEmployeePassword(person){
+    page("Yeni Parola Belirle",employees);
+    paragraph(person.fullName+" sonraki girişinde bu parolayı değiştirecek.");
+    form([["Yeni geçici parola","password","password"]],"Kaydet",async data=>{
+        if(!data.password.trim()||data.password.length>150)throw new Error("1–150 karakterlik parola girin.");
+        await api("/admin/employees/"+person.id+"/password","PUT",data);
+        employees();
+        info("Geçici parola kaydedildi.");
+    });
+}function employee(){
     page("Kullanıcı oluştur",admin);
     const f=form([["Personel numarası","employeeNumber"],["Ad soyad","fullName"],["İşe giriş tarihi","hireDate","date",today()],
         ["Kullanıcı adı","username"],["Geçici parola","temporaryPassword","password"]],"Kullanıcıyı Kaydet",async data=>{
@@ -350,12 +410,12 @@ function workedOn(shift,date,now){
     const start=Date.parse(shift.startUtc), end=shift.endUtc?Date.parse(shift.endUtc):now;
     return turkeyDate(new Date(start))<=date&&date<=turkeyDate(new Date(Math.max(start,end-1)));
 }
-function workCalendar(selected,shifts){
+function workCalendar(employeeId,selected,shifts){
     const [year,month]=selected.split("-").map(Number), first=new Date(Date.UTC(year,month-1,1));
     const next=new Date(Date.UTC(year,month,1)), past=new Date(Date.UTC(year,month-2,1));
     const title=new Intl.DateTimeFormat("tr-TR",{timeZone:"UTC",year:"numeric",month:"long"}).format(first);
     const holder=el("section",undefined,"work-calendar"), controls=el("div",undefined,"calendar-controls");
-    const select=date=>report(null,date);
+    const select=date=>report(employeeId,date);
     controls.append(command("‹",()=>select(past.toISOString().slice(0,10))),el("strong",title),
         command("›",()=>select(next.toISOString().slice(0,10))));
     controls.firstChild.setAttribute("aria-label","Önceki ay");
@@ -379,16 +439,14 @@ function workCalendar(selected,shifts){
 async function report(employeeId,date){
     const manage=employeeId!==null&&session?.role==="ADMIN";
     const id=page("Çalışma ve izin kayıtları",manage?employees:home);
-    const filters=el("form");app.append(filters);const day=input(filters,"Rapor tarihi","date","date",date);
-    filters.onsubmit=e=>e.preventDefault();day.onchange=()=>{if(day.value)report(employeeId,day.value).catch(e=>info(e.message,true));};
     const d=await api("/report?date="+encodeURIComponent(date)+(manage?"&employeeId="+employeeId:""));
     if(pageId!==id)return;
-    if(!manage)workCalendar(date,d.shifts);
+    workCalendar(employeeId,date,d.shifts);
     app.append(el("h2",d.fullName));
     const labels={day:"Günlük",week:"Haftalık",month:"Aylık"};
     for(const p of d.periods)card(labels[p.kind]+" · Net "+duration(p.netSeconds),p.start+" – "+p.end+"\nBrüt "+duration(p.grossSeconds)+" · Mola "+duration(p.breakSeconds)+(p.openShifts?" · "+p.openShifts+" açık mesai":""));
-    app.append(el("h2",manage?"Giriş, çıkış ve mola":displayDate(date)+" · Mesai Detayı"));
-    const now=Date.now(), shifts=manage?d.shifts:d.shifts.filter(shift=>workedOn(shift,date,now));
+    app.append(el("h2",displayDate(date)+" · Mesai Detayı"));
+    const now=Date.now(), shifts=d.shifts.filter(shift=>workedOn(shift,date,now));
     if(!shifts.length)paragraph(manage?"Seçilen dönemde mesai kaydı yok.":"Seçilen günde mesai kaydı yok.");
     for(const shift of shifts){
         const breaks=shift.breaks.reduce((sum,b)=>sum+diff(b.startUtc,b.endUtc),0), gross=diff(shift.startUtc,shift.endUtc);
@@ -400,7 +458,7 @@ async function report(employeeId,date){
     }
     app.append(el("h2","İzinler"));paragraph("Yıllık izin bakiyesi "+d.annualLeaveBalance+" gün.");
     if(manage){const a=el("div",undefined,"actions");a.append(command("İzin Kaydı Oluştur",()=>leave(employeeId,date)),command("Yıllık İzin Hakkı Ekle",()=>grant(employeeId,date)));app.append(a);}
-    if(!manage)app.append(command("İzin Talebi Oluştur",()=>leave(null,date),true));
+    if(session?.role==="PERSONEL")app.append(command("İzin Talebi Oluştur",()=>leave(null,date),true));
     for(const l of d.leave){
         const states={BEKLIYOR:"Onay bekliyor",ONAYLI:"Onaylı",IPTAL:"İptal"};
         const c=card((l.type==="YILLIK"?"Yıllık izin":"Günlük izin")+" · "+(states[l.status]||l.status),l.startDate+" – "+l.endDate+" · "+l.days+" gün"+(l.deductsAnnual?"\nYıllık izin bakiyesinden düşülür.":""));
@@ -435,19 +493,27 @@ function leave(employeeId,date){
             info("İzin talebi onaya gönderildi.");
         });
     f.elements.note.required=false;
-    const total=el("p","Toplam 1 takvim günü");total.setAttribute("aria-live","polite");
+    const total=el("p");total.setAttribute("aria-live","polite");
     f.insertBefore(total,f.lastElementChild);
     const refresh=()=>{
-        try{total.textContent="Toplam "+leaveRange(f.elements.startDate.value,f.elements.endDate.value).days+" takvim günü";}
+        try{
+            const range=leaveRange(f.elements.startDate.value,f.elements.endDate.value);
+            const next=new Date(Date.parse(range.endDate)+86400000).toISOString().slice(0,10);
+            total.textContent="Toplam "+range.days+" takvim günü (izinden sonraki ilk mesai günü "+displayDate(next).replaceAll(".","-")+")";
+        }
         catch{total.textContent="Geçerli bir tarih aralığı girin.";}
     };
-    f.elements.startDate.oninput=f.elements.endDate.oninput=refresh;
+    f.elements.startDate.oninput=f.elements.endDate.oninput=refresh;refresh();
     for(const [name,label] of [["startDate","Başlangıç Takvimi"],["endDate","Bitiş Takvimi"]]){
         const field=f.elements[name], chooser=el("input");
         chooser.type="date";chooser.value=date;
         chooser.setAttribute("aria-label",label);
         chooser.onchange=()=>{if(chooser.value){field.value=displayDate(chooser.value);refresh();}};
-        field.insertAdjacentElement("afterend",chooser);
+        const box=el("span",undefined,"date-field-box"), icon=el("span","▦","date-field-icon");
+        icon.setAttribute("aria-hidden","true");
+        field.insertAdjacentElement("beforebegin",box);
+        chooser.className="date-field-picker";
+        box.append(field,icon,chooser);
         field.addEventListener("input",()=>{try{chooser.value=leaveDate(field.value).iso;}catch{chooser.value="";}});
     }
     if(manage){

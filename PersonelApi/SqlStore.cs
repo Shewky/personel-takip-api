@@ -89,7 +89,7 @@ sealed class SqlStore(IConfiguration configuration)
         await using var db = await Open(ct);
         await using var cmd = Command(db, """
             SELECT k.KullaniciId, k.PersonelId, k.ParolaOzeti, k.Rol, k.ParolaDegistirmeli,
-                   CAST(CASE WHEN k.Aktif = 1 AND (k.Rol = 'ADMIN' OR p.Aktif = 1) THEN 1 ELSE 0 END AS bit),
+                   CAST(CASE WHEN k.Aktif = 1 AND (p.Aktif = 1 OR (k.Rol = 'ADMIN' AND k.PersonelId IS NULL)) THEN 1 ELSE 0 END AS bit),
                    k.KullaniciAdi, CAST(CASE WHEN k.Rol = 'ADMIN' AND d.Aktif = 1 THEN 1 ELSE 0 END AS bit)
             FROM personel.Kullanici k LEFT JOIN personel.Personel p ON p.PersonelId = k.PersonelId
             LEFT JOIN personel.OkutmaCihazi d ON d.AnahtarOzeti = HASHBYTES('SHA2_256', @scannerDomain + CONVERT(varchar(11), k.KullaniciId))
@@ -144,20 +144,32 @@ sealed class SqlStore(IConfiguration configuration)
         return new ScanResult(reader.GetString(0), reader.GetString(1));
     }
 
-    public async Task<IReadOnlyList<EmployeeRow>> Employees(CancellationToken ct)
+    public async Task<IReadOnlyList<EmployeeRow>> Employees(bool includeInactive, HashSet<int> onlineUsers, CancellationToken ct)
     {
         await using var db = await Open(ct);
         await using var cmd = Command(db, """
             SELECT p.PersonelId, p.PersonelNo, p.AdSoyad, p.IseGirisTarihi, p.Aktif, k.KullaniciAdi, k.Rol,
-                   pending.Total, pending.Annual, pending.FirstDate
+                   pending.Total, pending.Annual, pending.FirstDate, k.KullaniciId,
+                   m.GirisUtc, b.BaslangicUtc, absence.BaslangicTarihi, absence.BitisTarihi
             FROM personel.Personel p LEFT JOIN personel.Kullanici k ON k.PersonelId = p.PersonelId
             OUTER APPLY (
                 SELECT COUNT(*) AS Total, COUNT(CASE WHEN i.IzinTuru = 'YILLIK' THEN 1 END) AS Annual,
                        MIN(i.BaslangicTarihi) AS FirstDate
                 FROM personel.Izin i WHERE i.PersonelId = p.PersonelId AND i.Durum = 'BEKLIYOR'
             ) pending
+            LEFT JOIN personel.Mesai m ON m.PersonelId = p.PersonelId AND m.CikisUtc IS NULL
+            LEFT JOIN personel.Mola b ON b.MesaiId = m.MesaiId AND b.BitisUtc IS NULL
+            OUTER APPLY (
+                SELECT TOP (1) i.BaslangicTarihi, i.BitisTarihi
+                FROM personel.Izin i WHERE i.PersonelId = p.PersonelId AND i.Durum = 'ONAYLI'
+                AND @today BETWEEN i.BaslangicTarihi AND i.BitisTarihi
+                ORDER BY i.BaslangicTarihi, i.BitisTarihi DESC, i.IzinId
+            ) absence
+            WHERE @includeInactive = 1 OR p.Aktif = 1
             ORDER BY p.AdSoyad, p.PersonelId;
             """);
+        Add(cmd, "@includeInactive", SqlDbType.Bit, includeInactive);
+        Add(cmd, "@today", SqlDbType.Date, ReportPeriods.Today.ToDateTime(TimeOnly.MinValue));
         await using var reader = await cmd.ExecuteReaderAsync(ct);
         var list = new List<EmployeeRow>();
         while (await reader.ReadAsync(ct))
@@ -165,8 +177,66 @@ sealed class SqlStore(IConfiguration configuration)
                 DateOnly.FromDateTime(reader.GetDateTime(3)), reader.GetBoolean(4),
                 reader.IsDBNull(5) ? null : reader.GetString(5), reader.IsDBNull(6) ? null : reader.GetString(6),
                 reader.GetInt32(7), reader.GetInt32(8),
-                reader.IsDBNull(9) ? null : DateOnly.FromDateTime(reader.GetDateTime(9))));
+                reader.IsDBNull(9) ? null : DateOnly.FromDateTime(reader.GetDateTime(9)),
+                reader.GetBoolean(4) && !reader.IsDBNull(10) && onlineUsers.Contains(reader.GetInt32(10)),
+                ReadOptionalUtc(reader, 11), ReadOptionalUtc(reader, 12),
+                reader.IsDBNull(13) ? null : DateOnly.FromDateTime(reader.GetDateTime(13)),
+                reader.IsDBNull(14) || reader.GetDateTime(14).Date == DateTime.MaxValue.Date ? null : DateOnly.FromDateTime(reader.GetDateTime(14)).AddDays(1)));
         return list;
+    }
+
+    public async Task<int?> ManageEmployee(UserRow actor, int employeeId, bool? active, string? passwordHash, CancellationToken ct)
+    {
+        await using var db = await Open(ct);
+        await using var cmd = Command(db, """
+            SET XACT_ABORT ON;
+            BEGIN TRANSACTION;
+            DECLARE @role varchar(10), @target int, @username nvarchar(80);
+            IF NOT EXISTS (SELECT 1 FROM personel.Personel WITH (UPDLOCK, HOLDLOCK) WHERE PersonelId = @employee)
+            BEGIN
+                ROLLBACK TRANSACTION;
+                SELECT -1;
+                RETURN;
+            END;
+            SELECT @target = KullaniciId, @role = Rol, @username = KullaniciAdi
+            FROM personel.Kullanici WITH (UPDLOCK, HOLDLOCK) WHERE PersonelId = @employee;
+            IF @target = @actor OR @username COLLATE Latin1_General_100_BIN2 = N'admin'
+                OR (@role = 'ADMIN' AND @primary = 0)
+            BEGIN
+                ROLLBACK TRANSACTION;
+                SELECT -2;
+                RETURN;
+            END;
+            IF @hash IS NOT NULL AND @target IS NULL
+            BEGIN
+                ROLLBACK TRANSACTION;
+                SELECT -3;
+                RETURN;
+            END;
+            IF @active IS NOT NULL
+            BEGIN
+                UPDATE personel.Personel SET Aktif = @active WHERE PersonelId = @employee;
+                UPDATE personel.Kullanici SET Aktif = @active WHERE KullaniciId = @target;
+            END;
+            IF @hash IS NOT NULL
+                UPDATE personel.Kullanici SET ParolaOzeti = @hash, ParolaDegistirmeli = 1 WHERE KullaniciId = @target;
+            COMMIT TRANSACTION;
+            SELECT @target;
+            """);
+        Add(cmd, "@employee", SqlDbType.Int, employeeId);
+        Add(cmd, "@actor", SqlDbType.Int, actor.Id);
+        Add(cmd, "@primary", SqlDbType.Bit, actor.IsPrimaryAdmin);
+        Add(cmd, "@active", SqlDbType.Bit, (object?)active ?? DBNull.Value);
+        Add(cmd, "@hash", SqlDbType.NVarChar, (object?)passwordHash ?? DBNull.Value, 512);
+        var result = await cmd.ExecuteScalarAsync(ct);
+        return result switch
+        {
+            -1 => throw new ApiFailure(404, "Personel bulunamadı."),
+            -2 => throw new ApiFailure(403, "Bu hesabı değiştirme yetkiniz yok."),
+            -3 => throw new ApiFailure(404, "Personelin kullanıcı hesabı yok."),
+            int id => id,
+            _ => null
+        };
     }
 
     public async Task<int> CreateEmployee(string number, string fullName, DateOnly hireDate,
@@ -517,7 +587,8 @@ sealed class SqlStore(IConfiguration configuration)
 
 sealed record ScanResult(string Employee, string Operation);
 sealed record AdminScanner(int Id, string Username, string FullName, bool Enabled);
-sealed record EmployeeRow(int Id, string EmployeeNumber, string FullName, DateOnly HireDate, bool Active, string? Username, string? Role, int PendingLeaveCount, int PendingAnnualLeaveCount, DateOnly? FirstPendingLeaveDate);
+sealed record EmployeeRow(int Id, string EmployeeNumber, string FullName, DateOnly HireDate, bool Active, string? Username, string? Role, int PendingLeaveCount, int PendingAnnualLeaveCount, DateOnly? FirstPendingLeaveDate, bool Online,
+    DateTime? ShiftStartedUtc, DateTime? BreakStartedUtc, DateOnly? LeaveStartedDate, DateOnly? LeaveReturnDate);
 
 sealed record StaffDashboard(string FullName, string State, DateTime? StartUtc, DateTime? EndUtc,
     DateTime? BreakStartUtc, long GrossSeconds, long BreakSeconds, long NetSeconds, string[] AllowedOperations, int ShiftNumber = 0)

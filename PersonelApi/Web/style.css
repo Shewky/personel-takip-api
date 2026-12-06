@@ -3,3 +3,8 @@
 .performance-bar{display:flex;height:10px;border-radius:5px;overflow:hidden;background:#e8efed}.performance-bar .net{background:var(--green)}.performance-bar .break{background:#bd6724}
 .work-calendar{max-width:480px;margin:12px 0}.calendar-controls{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px}.calendar-grid{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:4px;text-align:center}.calendar-grid button{padding:3px 0;background:#f0f4f2}.calendar-grid .worked{background:#d8ede5}.calendar-grid .primary{background:var(--green);color:#fff}
 .performance-pie{display:block;width:min(100%,250px);height:auto;margin:10px 0}.pie-legend{list-style:none;padding:0;margin:6px 0}.pie-legend li{margin:4px 0}.pie-swatch{display:inline-block;width:12px;height:12px;border-radius:3px;margin-right:8px}
+.pending-leave{color:#916000;font-weight:700}.staff-online{color:#19764c}.staff-offline{color:#aa3037}
+.date-field-box{display:block;position:relative}.date-field-box input[type=text]{padding-right:49px}
+.date-field-icon,.date-field-picker{position:absolute;right:0;top:0;width:44px;height:100%}
+.date-field-icon{display:grid;place-items:center;color:var(--green);font-size:22px;pointer-events:none}
+.date-field-picker{opacity:0;cursor:pointer;padding:0}.date-field-picker::-webkit-calendar-picker-indicator{position:absolute;inset:0;width:100%;height:100%;cursor:pointer}

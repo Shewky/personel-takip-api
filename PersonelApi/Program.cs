@@ -87,8 +87,15 @@ v1.MapPost("/login", async (LoginRequest input, SqlStore store, SessionStore ses
     var session = sessions.Create(user);
     return Results.Ok(new { token = session.Token, expiresUtc = session.Expiry, user.Role,
         user.EmployeeId, passwordChangeRequired = user.MustChange,
-        canScan = user.CanScan, canManageAdmins = user.IsPrimaryAdmin });
+        canScan = user.CanScan, canManageAdmins = user.IsPrimaryAdmin, canWork = user.CanWork });
 }).RequireRateLimiting("login");
+
+v1.MapPost("/presence", async (HttpContext context, SqlStore store, SessionStore sessions, CancellationToken ct) =>
+{
+    await Auth.User(context, store, sessions, ct, allowPasswordChange: true);
+    sessions.MarkPresent(Input.Bearer(context));
+    return Results.NoContent();
+});
 
 v1.MapPost("/logout", (HttpContext context, SessionStore sessions) =>
 {
@@ -115,7 +122,7 @@ v1.MapPost("/password", async (HttpContext context, PasswordRequest input, SqlSt
 v1.MapGet("/work-status", async (HttpContext context, SqlStore store, SessionStore sessions, CancellationToken ct) =>
 {
     var user = await Auth.User(context, store, sessions, ct);
-    if (user.Role != "PERSONEL" || user.EmployeeId is not int employeeId)
+    if (!user.CanWork || user.EmployeeId is not int employeeId)
         throw new ApiFailure(403, "Mesai durumu personel hesabına aittir.");
     return Results.Ok(await store.WorkStatus(employeeId, ct));
 });
@@ -123,7 +130,7 @@ v1.MapGet("/work-status", async (HttpContext context, SqlStore store, SessionSto
 v1.MapPost("/qr", async (HttpContext context, QrRequest input, SqlStore store, SessionStore sessions, CancellationToken ct) =>
 {
     var user = await Auth.User(context, store, sessions, ct);
-    if (user.Role != "PERSONEL" || user.EmployeeId is not int employeeId)
+    if (!user.CanWork || user.EmployeeId is not int employeeId)
         throw new ApiFailure(403, "QR kodu personel hesabından oluşturulur.");
     var operation = Input.Required(input.Operation, 15, "İşlem").ToUpperInvariant();
     if (operation is not ("GIRIS" or "CIKIS" or "MOLA_BASLAT" or "MOLA_BITIR"))
@@ -151,7 +158,7 @@ v1.MapPost("/admin/scan", async (HttpContext context, ScanRequest input, SqlStor
 v1.MapGet("/admin/scanner-status", async (HttpContext context, SqlStore store, SessionStore sessions, CancellationToken ct) =>
 {
     var user = await Auth.Admin(context, store, sessions, ct);
-    return Results.Ok(new { canScan = user.CanScan, canManageAdmins = user.IsPrimaryAdmin });
+    return Results.Ok(new { canScan = user.CanScan, canManageAdmins = user.IsPrimaryAdmin, canWork = user.CanWork });
 });
 
 v1.MapGet("/admin/scanners", async (HttpContext context, SqlStore store, SessionStore sessions, CancellationToken ct) =>
@@ -174,15 +181,34 @@ v1.MapGet("/report", async (HttpContext context, int? employeeId, DateOnly? date
     var user = await Auth.User(context, store, sessions, ct);
     if (user.Role == "PERSONEL" && employeeId.HasValue && employeeId != user.EmployeeId)
         throw new ApiFailure(403, "Bu personelin raporuna erişemezsiniz.");
-    var target = user.Role == "ADMIN" ? employeeId : user.EmployeeId;
+    var target = user.Role == "ADMIN" ? employeeId ?? user.EmployeeId : user.EmployeeId;
     if (target is null or <= 0) throw new ApiFailure(400, "Personel seçin.");
     return Results.Ok(await store.Report(target.Value, date ?? ReportPeriods.Today, ct));
 });
 
-v1.MapGet("/admin/employees", async (HttpContext context, SqlStore store, SessionStore sessions, CancellationToken ct) =>
+v1.MapGet("/admin/employees", async (HttpContext context, bool? includeInactive, SqlStore store, SessionStore sessions, CancellationToken ct) =>
 {
     await Auth.Admin(context, store, sessions, ct);
-    return Results.Ok(await store.Employees(ct));
+    return Results.Ok(await store.Employees(includeInactive == true, sessions.OnlineUsers(), ct));
+});
+
+v1.MapPut("/admin/employees/{id:int}/password", async (HttpContext context, int id, AdminPassword input, SqlStore store,
+    SessionStore sessions, CancellationToken ct) =>
+{
+    var actor = await Auth.Admin(context, store, sessions, ct);
+    var target = await store.ManageEmployee(actor, id, null, Credentials.Hash(Input.NewPassword(input.Password)), ct);
+    if (target.HasValue) sessions.RemoveFor(target.Value);
+    return Results.NoContent();
+});
+
+v1.MapPut("/admin/employees/{id:int}/active", async (HttpContext context, int id, EmployeeActive input, SqlStore store,
+    SessionStore sessions, CancellationToken ct) =>
+{
+    var actor = await Auth.Admin(context, store, sessions, ct);
+    if (input.Active is not bool enabled) throw new ApiFailure(400, "Personel durumu belirtilmeli.");
+    var target = await store.ManageEmployee(actor, id, enabled, null, ct);
+    if (!enabled && target.HasValue) sessions.RemoveFor(target.Value);
+    return Results.NoContent();
 });
 
 v1.MapPost("/admin/employees", async (HttpContext context, EmployeeRequest input,
@@ -324,6 +350,8 @@ record LoginRequest(string? Username, string? Password);
 record PasswordRequest(string? CurrentPassword, string? NewPassword, string? ConfirmPassword = null);
 record QrRequest(string? Operation);
 record ScanRequest(string? Qr);
+record AdminPassword(string? Password);
+record EmployeeActive(bool? Active);
 record EmployeeRequest(string? EmployeeNumber, string? FullName, DateOnly? HireDate, string? Username, string? TemporaryPassword, string? Role = null, bool CanScan = false);
 record DeviceRequest(string? Name);
 record ScannerPermission(bool Enabled);
