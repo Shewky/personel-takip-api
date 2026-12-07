@@ -19,7 +19,7 @@ static class DeviceAndTargets
                 throw new ApiFailure(400, "Bağlama kodunu ve cihaz türünü kontrol edin.");
             var model = Input.Required(input.Model, 150, "Cihaz bilgisi");
             var secret = Credentials.NewToken();
-            await store.LinkDevice(Credentials.Digest(input.Ticket!), Credentials.Digest(secret), input.Platform, model, ct);
+            await store.LinkDevice(Credentials.Digest(input.Ticket!), Credentials.Digest(secret), input.Platform, model, DeviceSecret(context), ct);
             if (input.Platform == "android") return Results.Ok(new { deviceSecret = secret });
             context.Response.Cookies.Append(DeviceCookie, secret, new CookieOptions {
                 Path = "/", HttpOnly = true, Secure = true, SameSite = SameSiteMode.Strict, MaxAge = TimeSpan.FromDays(365)
@@ -48,7 +48,7 @@ static class DeviceAndTargets
             var plan = ExcelWorkReport.Plan(period, date, targets);
             var people = await store.ExportWork(plan, ct);
             return Results.File(ExcelWorkReport.Write(plan, people),
-                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", plan.Name);
+                "application/vnd.ms-excel", plan.Name);
         });
     }
 
@@ -61,28 +61,62 @@ sealed record WorkTargets(decimal? Daily, decimal? Weekly, decimal? Monthly);
 
 sealed partial class SqlStore
 {
-    public async Task<bool> IsLinkedDevice(string key, CancellationToken ct)
+    public async Task<bool> IsLinkedDevice(string key, CancellationToken ct, int? userId = null)
     {
         if (!Credentials.IsToken(key)) return false;
         await using var db = await Open(ct);
-        await using var cmd = Command(db, "SELECT 1 FROM personel.BagliCihaz WHERE AnahtarOzeti = @key;");
+        await using var cmd = Command(db, "SELECT 1 FROM personel.BagliCihaz WHERE AnahtarOzeti = @key AND YenilendiUtc IS NULL AND (@user IS NULL OR KullaniciId = @user);");
         Add(cmd, "@key", SqlDbType.Binary, Credentials.Digest(key), 32);
+        Add(cmd, "@user", SqlDbType.Int, (object?)userId ?? DBNull.Value);
         return await cmd.ExecuteScalarAsync(ct) is 1;
     }
 
-    public async Task LinkDevice(byte[] ticket, byte[] key, string platform, string model, CancellationToken ct)
+    public async Task ClaimDevice(string key, int id, CancellationToken ct)
+    {
+        if (!Credentials.IsToken(key)) throw DeviceLinkRequired();
+        await using var db = await Open(ct);
+        await using var cmd = Command(db, """
+            SET NOCOUNT ON;
+            UPDATE personel.BagliCihaz SET KullaniciId = @user
+            WHERE AnahtarOzeti = @key AND YenilendiUtc IS NULL AND KullaniciId IS NULL;
+            SELECT d.KullaniciId, k.KullaniciAdi
+            FROM personel.BagliCihaz d JOIN personel.Kullanici k ON k.KullaniciId = d.KullaniciId
+            WHERE d.AnahtarOzeti = @key AND d.YenilendiUtc IS NULL;
+            """);
+        Add(cmd, "@key", SqlDbType.Binary, Credentials.Digest(key), 32);
+        Add(cmd, "@user", SqlDbType.Int, id);
+        await using var row = await cmd.ExecuteReaderAsync(ct);
+        if (!await row.ReadAsync(ct)) throw DeviceLinkRequired();
+        if (row.GetInt32(0) != id)
+            throw new ApiFailure(409, $"Bu cihaz '{row.GetString(1)}' kullanıcısına bağlı.");
+    }
+
+    private static ApiFailure DeviceLinkRequired() =>
+        new(428, "Bu cihaz bağlı değil. HTA içinden Bağlı Cihazlar → Yeni Ekle işlemini kullanın.");
+
+    public async Task LinkDevice(byte[] ticket, byte[] key, string platform, string model, string previous, CancellationToken ct)
     {
         await using var db = await Open(ct);
         await using var cmd = Command(db, """
+            SET NOCOUNT ON;
+            SET XACT_ABORT ON;
+            BEGIN TRANSACTION;
             UPDATE personel.BagliCihaz
             SET AnahtarOzeti = @key, Platform = @platform, Model = @model, BaglanmaUtc = SYSUTCDATETIME()
             WHERE BiletOzeti = @ticket AND BiletBitisUtc > SYSUTCDATETIME() AND AnahtarOzeti IS NULL;
+            DECLARE @changed int = @@ROWCOUNT;
+            IF @changed = 1 AND @previous IS NOT NULL
+                UPDATE personel.BagliCihaz SET YenilendiUtc = SYSUTCDATETIME()
+                WHERE AnahtarOzeti = @previous AND YenilendiUtc IS NULL;
+            COMMIT TRANSACTION;
+            SELECT @changed;
             """);
         Add(cmd, "@ticket", SqlDbType.Binary, ticket, 32);
         Add(cmd, "@key", SqlDbType.Binary, key, 32);
         Add(cmd, "@platform", SqlDbType.VarChar, platform, 10);
         Add(cmd, "@model", SqlDbType.NVarChar, model, 150);
-        if (await cmd.ExecuteNonQueryAsync(ct) != 1)
+        Add(cmd, "@previous", SqlDbType.Binary, Credentials.IsToken(previous) ? Credentials.Digest(previous) : DBNull.Value, 32);
+        if (await cmd.ExecuteScalarAsync(ct) is not 1)
             throw new ApiFailure(409, "Bağlama kodu kullanılmış veya süresi dolmuş. HTA'dan yeni kod alın.");
     }
 

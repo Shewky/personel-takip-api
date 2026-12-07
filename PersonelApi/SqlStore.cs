@@ -79,6 +79,8 @@ sealed partial class SqlStore(IConfiguration configuration)
                 AND OBJECT_ID(N'personel.BagliCihaz', N'U') IS NOT NULL
                 AND OBJECT_ID(N'personel.CalismaHedefi', N'U') IS NOT NULL
                 AND COL_LENGTH(N'personel.Personel', N'Gorev') IS NOT NULL
+                AND COL_LENGTH(N'personel.BagliCihaz', N'KullaniciId') IS NOT NULL
+                AND COL_LENGTH(N'personel.BagliCihaz', N'YenilendiUtc') IS NOT NULL
                 THEN 1 ELSE 0 END;
             """);
         return (int)(await cmd.ExecuteScalarAsync(ct) ?? 0) == 1;

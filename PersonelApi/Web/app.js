@@ -53,7 +53,7 @@ async function api(path,method="GET",body,manualToken){
         let reason="İşlem tamamlanamadı (HTTP "+res.status+").";
         try{const j=await res.json();reason=j.error||reason;}catch{}
         if(res.status===401 && manualToken===undefined && session){session=null;login();}
-        throw new Error(reason);
+        throw Object.assign(new Error(reason),{status:res.status});
     }
     return res.status===204?null:await res.json();
 }
@@ -80,7 +80,11 @@ function form(fields,label,submit){
 function login(){
     page("Personel girişi");
     form([["Kullanıcı adı","username"],["Parola","password","password"]],"Giriş Yap",async data=>{
-        session=await api("/login","POST",data,"");
+        try{session=await api("/login","POST",data,"");}
+        catch(error){
+            if(error.status===409||error.status===428){offerBrowserRelink(error.message);return;}
+            throw error;
+        }
         showInactive=false;employeeSort="name";unreadMessages=0;
         markPresence();
         if(session.passwordChangeRequired)changePassword(true);else home();
@@ -92,14 +96,58 @@ function login(){
         browserLink(ticket);
     }
 }
+function offerBrowserRelink(message){
+    const modal=el("dialog",undefined,"staff-menu");
+    modal.setAttribute("aria-label","Cihaz bağlantısı");
+    modal.append(el("h2","Cihaz Bağlantısı"),el("p",message));
+    modal.append(command("Yeniden Bağlamak İçin Tıklayın",()=>{modal.close();browserLink();},true),
+        command("Kapat",()=>modal.close()));
+    modal.onclose=()=>modal.remove();document.body.append(modal);modal.showModal();
+}
 function browserLink(ticket=""){
-    page("Tarayıcıyı Bağla",login);
+    const id=page("Tarayıcıyı Bağla",login);
     paragraph("HTA'da Bağlı Cihazlar → Yeni Ekle bölümünden tek kullanımlık kod alın.");
-    form([["Bağlama kodu","ticket","text",ticket]],"Tarayıcıyı Bağla",async data=>{
+    const f=form([["Bağlama kodu","ticket","text",ticket]],"Tarayıcıyı Bağla",async data=>{
         const model=(navigator.userAgent||"Web tarayıcısı").slice(0,150);
         await api("/devices/link","POST",{ticket:data.ticket.trim(),platform:"web",model},"");
         login();info("Tarayıcı bağlandı. Kullanıcı hesabınızla giriş yapabilirsiniz.");
     });
+    const field=f.elements.ticket, wrap=el("div",undefined,"password"), video=el("video");
+    video.hidden=true;video.muted=true;video.setAttribute("playsinline","");
+    field.insertAdjacentElement("beforebegin",wrap);
+    const scan=command("📷",async()=>{
+        if(!navigator.mediaDevices?.getUserMedia||!window.ZXing)throw new Error("Kamera için güvenilen HTTPS ve kamera izni gerekir.");
+        if(camera){camera.reset();camera=null;video.hidden=true;return;}
+        const reader=new ZXing.BrowserQRCodeReader();camera=reader;video.hidden=false;
+        try{
+            await reader.decodeFromConstraints({video:{facingMode:"environment"},audio:false},video,result=>{
+                if(!result||camera!==reader||pageId!==id)return;
+                const code=pairingQrCode(result.getText());
+                if(!code){info("HTA'daki cihaz bağlama QR kodunu okutun.",true);return;}
+                camera=null;reader.reset();video.hidden=true;
+                field.value=code;
+                info("Bağlama kodu okundu.");field.focus();
+            });
+            if(pageId!==id)reader.reset();
+        }catch(error){
+            reader.reset();if(camera===reader)camera=null;video.hidden=true;throw error;
+        }
+    });
+    scan.setAttribute("aria-label","Bağlama kodunu kamerayla okut");
+    wrap.append(field,scan);f.insertBefore(video,f.lastElementChild);
+}
+function pairingQrCode(raw){
+    const value=raw.trim();
+    if(/^[A-Za-z0-9_-]{43}$/.test(value))return value;
+    const pieces=value.split("|");
+    if(pieces.length===4&&pieces[0]==="PTSET2"&&/^[A-Za-z0-9_-]{43}$/.test(pieces[3])){
+        try{if(new URL(pieces[1]).origin===location.origin)return pieces[3];}catch{}
+    }
+    try{
+        const url=new URL(value),ticket=new URLSearchParams(url.hash.slice(1)).get("pair");
+        if(url.origin===location.origin&&ticket&&/^[A-Za-z0-9_-]{43}$/.test(ticket))return ticket;
+    }catch{}
+    return null;
 }
 async function signOut(){
     if(!confirm("Oturumu kapatmak istediğinizden emin misiniz?"))return;
@@ -492,7 +540,7 @@ function excelMenu(selected){
                 });
                 if(!response.ok)throw new Error("Excel raporu indirilemedi.");
                 const url=URL.createObjectURL(await response.blob()), link=el("a");
-                link.href=url;link.download="Mesai-"+period+"-"+date+".xlsx";
+                link.href=url;link.download="Mesai-"+period+"-"+date+".xls";
                 document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),60000);
                 modal.close();
             },true));

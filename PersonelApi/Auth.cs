@@ -136,6 +136,8 @@ static class Auth
         var user = await store.User(session.UserId, ct);
         if (user is null || !user.Active || !string.Equals(session.PasswordHash, user.PasswordHash, StringComparison.Ordinal))
             throw new ApiFailure(401, "Oturum geçersiz. Yeniden giriş yapın.");
+        if (!await store.IsLinkedDevice(DeviceAndTargets.DeviceSecret(context), ct, user.Id))
+            throw new ApiFailure(401, "Cihaz bağlantısı değişmiş. Yeniden giriş yapın.");
         if (user.MustChange && !allowPasswordChange) throw new ApiFailure(403, "Önce geçici parolanızı değiştirin.");
         return user;
     }

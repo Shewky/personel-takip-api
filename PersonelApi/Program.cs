@@ -103,8 +103,7 @@ v1.MapPost("/login", async (HttpContext context, LoginRequest input, SqlStore st
     var user = await store.User(name, ct);
     var valid = Credentials.Verify(password, user?.PasswordHash);
     if (user is null || !valid || !user.Active) throw new ApiFailure(401, "Kullanıcı adı veya parola hatalı.");
-    if (!await store.IsLinkedDevice(DeviceAndTargets.DeviceSecret(context), ct))
-        throw new ApiFailure(428, "Bu cihaz bağlı değil. HTA içinden Bağlı Cihazlar → Yeni Ekle işlemini kullanın.");
+    await store.ClaimDevice(DeviceAndTargets.DeviceSecret(context), user.Id, ct);
     var session = sessions.Create(user);
     return Results.Ok(new { token = session.Token, expiresUtc = session.Expiry, user.Role,
         user.EmployeeId, passwordChangeRequired = user.MustChange,
