@@ -186,7 +186,7 @@ function personalWork(id){
                 const ordinal=dateFmt.format(date)===dateFmt.format(now)&&d.shiftNumber>1
                     ?"\nBugün başlattığınız "+d.shiftNumber+". mesainiz.":"";
                 summary=start+ordinal+(d.endUtc?"\nÇıkış "+time(d.endUtc):d.breakStartUtc?"\nMola başlangıcı "+time(d.breakStartUtc):"")+
-                    "\n"+Math.floor(d.breakSeconds/60)+" dakika mola kullandın.\nToplam mesai "+duration(d.grossSeconds)+" · Net çalışma "+duration(d.netSeconds);
+                    "\n"+Math.floor(d.breakSeconds/60)+" dakika mola kullandın.\nToplam mesai "+duration(d.grossSeconds)+" (mola dahil)";
             }
             card("Mesai özeti",summary,status);
             actions.replaceChildren(...d.allowedOperations.map(op=>command(ops[op],()=>showQr(op),true)));
@@ -558,31 +558,34 @@ async function performance(date){
     month.onchange=()=>{if(month.value)performance(month.value+"-01").catch(e=>info(e.message,true));};
     const result=await api("/admin/performance?date="+encodeURIComponent(date));
     if(pageId!==id)return;
-    const people=result.employees,days=result.days,net=people.reduce((sum,p)=>sum+p.netSeconds,0);
+    const people=result.employees,days=result.days.filter(day=>day.employees>0);
+    const work=people.reduce((sum,p)=>sum+p.workSeconds,0);
     const breaks=people.reduce((sum,p)=>sum+p.breakSeconds,0),open=people.reduce((sum,p)=>sum+p.openShifts,0);
     card("Aylık Ekip Özeti",people.filter(p=>p.workedDays>0).length+" / "+people.length+" çalışan mesai yaptı"+
-        "\nNet çalışma "+duration(net)+" · Mola "+duration(breaks)+" · Açık mesai "+open);
-    paragraph("Yeşil net çalışma süresini, turuncu mola süresini gösterir. Sürelere tamamlanan mesailer dahildir.");
-    performancePie(app,"Aylık Toplam Net Çalışma Payı",people,"netSeconds","En çok net çalışan");
+        "\nMesai (mola dahil) "+duration(work)+" · Mola "+duration(breaks)+" · Açık mesai "+open);
+    paragraph("Yeşil mola dışındaki süreyi, turuncu mola süresini gösterir. Sürelere tamamlanan mesailer dahildir.");
+    performancePie(app,"Aylık Toplam Mesai Payı",people,"workSeconds","En uzun mesai");
     const calendar=el("div"),daily=el("div");
     const current=today();
     const hasWork=date=>days.some(day=>day.date===date&&day.employees>0);
     app.append(calendar,daily);
     function drawDay(selected){
-        calendar.replaceChildren(monthCalendar(selected,hasWork,drawDay));
+        calendar.replaceChildren(monthCalendar(selected,hasWork,drawDay,undefined,hasWork));
         daily.replaceChildren(el("h2","Günlük Dağılım · "+displayDate(selected)));
         const chosen=days.find(day=>day.date===selected), list=chosen?.breakdown||[];
-        performancePie(daily,"Günlük Net Çalışma Payı",list,"netSeconds","En çok net çalışan");
+        performancePie(daily,"Günlük Mesai Payı",list,"workSeconds","En uzun mesai");
         performancePie(daily,"Günlük Mola Payı",list,"breakSeconds","En çok mola yapan");
     }
-    drawDay(current>=result.start&&current<=result.end?current:result.start);    function chart(title,rows,label,details){
+    if(days.length)drawDay(hasWork(current)?current:days[days.length-1].date);
+    else paragraph("Bu ay için günlük mesai kaydı yok.");
+    function chart(title,rows,label,details){
         app.append(el("h2",title));
-        const max=rows.reduce((value,row)=>Math.max(value,row.netSeconds+row.breakSeconds),1);
+        const max=rows.reduce((value,row)=>Math.max(value,row.workSeconds),1);
         for(const row of rows){
-            const entry=card(label(row),details(row)+" · Net "+duration(row.netSeconds)+" · Mola "+duration(row.breakSeconds));
+            const entry=card(label(row),details(row)+" · Mesai "+duration(row.workSeconds)+" · Mola "+duration(row.breakSeconds));
             const bar=el("div",undefined,"performance-bar");
             bar.setAttribute("aria-hidden","true");
-            for(const [name,amount] of [["net",row.netSeconds],["break",row.breakSeconds]]){
+            for(const [name,amount] of [["net",Math.max(0,row.workSeconds-row.breakSeconds)],["break",row.breakSeconds]]){
                 const segment=el("span",undefined,name);
                 segment.style.width=(100*amount/max)+"%";
                 bar.append(segment);
@@ -591,7 +594,7 @@ async function performance(date){
         }
     }
     chart("Çalışana Göre Çalışma ve Mola",people,p=>p.fullName+(p.active?"":" · Pasif"),p=>p.workedDays+" çalışılan gün · "+p.openShifts+" açık mesai");
-    chart("Günlük Ekip Çalışması",days,d=>displayDate(d.date),d=>d.employees+" çalışan");
+    if(days.length)chart("Günlük Ekip Çalışması",days,d=>displayDate(d.date),d=>d.employees+" çalışan");
 }
 function turkeyDate(value){
     const parts=Object.fromEntries(dateFmt.formatToParts(value).map(x=>[x.type,x.value]));
@@ -605,7 +608,7 @@ function workCalendar(employeeId,selected,shifts){
     const now=Date.now(), select=date=>report(employeeId,date);
     app.append(monthCalendar(selected,date=>shifts.some(shift=>workedOn(shift,date,now)),select,select));
 }
-function monthCalendar(selected,workedOnDay,select,changeMonth){
+function monthCalendar(selected,workedOnDay,select,changeMonth,visibleDay=()=>true){
     const [year,month]=selected.split("-").map(Number), first=new Date(Date.UTC(year,month-1,1));
     const next=new Date(Date.UTC(year,month,1)), past=new Date(Date.UTC(year,month-2,1));
     const title=new Intl.DateTimeFormat("tr-TR",{timeZone:"UTC",year:"numeric",month:"long"}).format(first);
@@ -621,6 +624,7 @@ function monthCalendar(selected,workedOnDay,select,changeMonth){
     for(let blank=0;blank<(first.getUTCDay()+6)%7;blank++)grid.append(el("span"));
     for(let day=1;day<=new Date(next.getTime()-86400000).getUTCDate();day++){
         const date=first.toISOString().slice(0,8)+String(day).padStart(2,"0");
+        if(!visibleDay(date)){grid.append(el("span"));continue;}
         const worked=workedOnDay(date);
         const button=command(day+(worked?" •":""),()=>select(date),date===selected);
         if(worked)button.classList.add("worked");
@@ -639,7 +643,7 @@ async function report(employeeId,date){
     workCalendar(employeeId,date,d.shifts);
     app.append(el("h2",d.fullName));
     const labels={day:"Günlük",week:"Haftalık",month:"Aylık"};
-    for(const p of d.periods)card(labels[p.kind]+" · Net "+duration(p.netSeconds),p.start+" – "+p.end+"\nBrüt "+duration(p.grossSeconds)+" · Mola "+duration(p.breakSeconds)+(p.openShifts?" · "+p.openShifts+" açık mesai":""));
+    for(const p of d.periods)card(labels[p.kind]+" · Mesai "+duration(p.grossSeconds),p.start+" – "+p.end+"\nMola dahil · Mola "+duration(p.breakSeconds)+(p.openShifts?" · "+p.openShifts+" açık mesai":""));
     app.append(el("h2",displayDate(date)+" · Mesai Detayı"));
     const now=Date.now(), shifts=d.shifts.filter(shift=>workedOn(shift,date,now));
     if(!shifts.length)paragraph(manage?"Seçilen dönemde mesai kaydı yok.":"Seçilen günde mesai kaydı yok.");
@@ -647,7 +651,7 @@ async function report(employeeId,date){
         const breaks=shift.breaks.reduce((sum,b)=>sum+diff(b.startUtc,b.endUtc),0), gross=diff(shift.startUtc,shift.endUtc);
         const lines=["Giriş: "+time(shift.startUtc),"Çıkış: "+(shift.endUtc?time(shift.endUtc):"Henüz çıkış yapılmadı")];
         shift.breaks.forEach((b,i)=>lines.push("",(i+1)+". mola · "+duration(diff(b.startUtc,b.endUtc)),"Başlangıç: "+time(b.startUtc),"Bitiş: "+(b.endUtc?time(b.endUtc):"Devam ediyor")));
-        lines.push("","Toplam mola: "+duration(breaks),"Brüt mesai: "+duration(gross),"Net çalışma: "+duration(gross-breaks));
+        lines.push("","Toplam mola: "+duration(breaks),"Toplam mesai (mola dahil): "+duration(gross));
         const state=shift.endUtc?"Tamamlanan mesai":"Devam eden mesai";
         card(shift.shiftNumber>0?shift.shiftNumber+". mesai · "+state:state,lines.join("\n"));
     }

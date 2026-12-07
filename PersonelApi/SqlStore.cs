@@ -408,7 +408,7 @@ sealed partial class SqlStore(IConfiguration configuration)
             if (!reader.IsDBNull(4))
                 shift.Breaks.Add(new Break(reader.GetInt64(4), ReadUtc(reader, 5), ReadOptionalUtc(reader, 6)));
         }
-        var daily = new (long Net, long Break, int People)[days.Length];
+        var daily = new (long Work, long Net, long Break, int People)[days.Length];
         var breakdown = days.Select(_ => new List<PerformanceDayEmployee>()).ToArray();
         var employees = new List<PerformanceEmployee>();
         foreach (var person in people)
@@ -421,17 +421,25 @@ sealed partial class SqlStore(IConfiguration configuration)
                 var day = ReportPeriods.Summarize(days[index], entries);
                 var worked = day.GrossSeconds > 0 || day.OpenShifts > 0;
                 if (worked) workedDays++;
+                daily[index].Work += day.GrossSeconds;
                 daily[index].Net += day.NetSeconds;
                 daily[index].Break += day.BreakSeconds;
                 if (worked) daily[index].People++;
-                if (day.NetSeconds > 0 || day.BreakSeconds > 0)
-                    breakdown[index].Add(new PerformanceDayEmployee(person.Id, person.Name, day.NetSeconds, day.BreakSeconds));
+                if (day.GrossSeconds > 0)
+                    breakdown[index].Add(new PerformanceDayEmployee(person.Id, person.Name, day.GrossSeconds, day.NetSeconds, day.BreakSeconds));
             }
             employees.Add(new PerformanceEmployee(person.Id, person.Name, person.Active, workedDays,
-                total.NetSeconds, total.BreakSeconds, total.OpenShifts));
+                total.GrossSeconds, total.NetSeconds, total.BreakSeconds, total.OpenShifts));
         }
-        return new PerformanceReport(month.First, month.Last, employees.OrderByDescending(person => person.NetSeconds).ToArray(),
-            days.Select((day, index) => new PerformanceDay(day.First, daily[index].Net, daily[index].Break, daily[index].People, breakdown[index])).ToArray());
+        var workedDates = new List<PerformanceDay>();
+        for (var index = 0; index < days.Length; index++)
+        {
+            var (work, net, breaks, count) = daily[index];
+            if (count > 0)
+                workedDates.Add(new PerformanceDay(days[index].First, work, net, breaks, count, breakdown[index]));
+        }
+        return new PerformanceReport(month.First, month.Last,
+            employees.OrderByDescending(person => person.WorkSeconds).ToArray(), workedDates);
     }
 
     public async Task<long> CreateLeave(int admin, int employee, string type, DateOnly start, DateOnly end,

@@ -57,7 +57,7 @@ static class ExcelWorkReport
         foreach (var item in people)
         {
             var hours = plan.Columns.Select(c=>c.Range is null || c.Range.First>today
-                ? (decimal?)null : Math.Round(ReportPeriods.Summarize(c.Range,item.Shifts.Values).NetSeconds/3600m,2)).ToArray();
+                ? (decimal?)null : Math.Round(ReportPeriods.Summarize(c.Range,item.Shifts.Values).GrossSeconds/3600m,2)).ToArray();
             rows.Add(new[] {item.Name}.Concat(plan.Columns.Select((c,i)=>hours[i] is decimal actual ? Delta(actual-c.Target) : ""))
                 .Append("").ToArray());
             rows.Add(new[] {"Toplam saat"}.Concat(hours.Select(x=>x.HasValue?(object)x.Value:""))
