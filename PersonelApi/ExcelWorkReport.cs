@@ -60,11 +60,13 @@ static class ExcelWorkReport
                 ? (decimal?)null : Math.Round(ReportPeriods.Summarize(c.Range,item.Shifts.Values).GrossSeconds/3600m,2)).ToArray();
             rows.Add(new[] {item.Name}.Concat(plan.Columns.Select((c,i)=>hours[i] is decimal actual ? Delta(actual-c.Target) : ""))
                 .Append("").ToArray());
-            rows.Add(new[] {"Toplam saat"}.Concat(hours.Select(x=>x.HasValue?(object)x.Value:""))
-                .Append(Math.Round(hours.Sum()??0,2)).ToArray());
+            rows.Add(new[] {"Toplam saat"}.Concat(hours.Select(DisplayHours))
+                .Append(DisplayHours(hours.Sum())).ToArray());
         }
         return BinaryExcel.Write(rows, Array.FindIndex(plan.Columns, c=>c.Selected)+1);
     }
+    private static object DisplayHours(decimal? hours) => hours is decimal value && value != 0 ? value : "";
+
     private static string Delta(decimal value) => value == 0 ? "✓"
         : (value > 0 ? "+" : "") + value.ToString("0.##",CultureInfo.InvariantCulture);
 

@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 
 static class BinaryExcel
@@ -7,6 +8,11 @@ static class BinaryExcel
     private const uint LastSector = 0xFFFFFFFE;
     private const uint FatSector = 0xFFFFFFFD;
     private const int BiffLimit = 8224;
+    private const ushort DefaultStyle = 15;
+    private const ushort BoldStyle = 16;
+    private const ushort CenterStyle = 17;
+    private const ushort BoldCenterStyle = 18;
+    private const ushort GreenCenterStyle = 19;
 
     public static byte[] Write(IReadOnlyList<object[]> rows, int selected)
     {
@@ -30,7 +36,7 @@ static class BinaryExcel
             foreach (var value in new ushort[]{0,0,17000,10000,0x0038,0,0,1,600}) w.Write(value);
         });
         Font(writer,false); Font(writer,true);
-        for (var index = 0; index <= 16; index++) Format(writer, index);
+        for (var index = 0; index <= GreenCenterStyle; index++) Format(writer, index);
         Record(writer, 0x0293, w => { w.Write((ushort)0x8000); w.Write((byte)0); w.Write((byte)0xFF); });
         var sheetOffset = workbook.Position + 4;
         Record(writer, 0x0085, w => {
@@ -57,11 +63,17 @@ static class BinaryExcel
             for (var j=0;j<rows[i].Length;j++)
             {
                 var cell=rows[i][j];
-                var xf=(ushort)(i==0 && (j==0 || j==selected)?16:15);
+                var bold = i == 0 && (j == 0 || j == selected);
                 if (cell is decimal number)
-                    Record(writer,0x0203,w=>{w.Write((ushort)i);w.Write((ushort)j);w.Write(xf);w.Write((double)number);});
+                    Record(writer,0x0203,w=>{w.Write((ushort)i);w.Write((ushort)j);w.Write(CenterStyle);w.Write((double)number);});
                 else if (cell is string text && text.Length>0)
+                {
+                    var numeric = j > 0 && decimal.TryParse(text, NumberStyles.Number, CultureInfo.InvariantCulture, out _);
+                    ushort xf = j > 0 && (text == "✓" || (numeric && text.StartsWith('+'))) ? GreenCenterStyle
+                        : numeric ? (bold ? BoldCenterStyle : CenterStyle)
+                        : bold ? BoldStyle : DefaultStyle;
                     Record(writer,0x00FD,w=>{w.Write((ushort)i);w.Write((ushort)j);w.Write(xf);w.Write(indexes[text]);});
+                }
             }
         Record(writer,0x023E,w=>{
             w.Write((ushort)0x06B6);w.Write((ushort)0);w.Write((ushort)0);w.Write(0u);
@@ -84,9 +96,18 @@ static class BinaryExcel
     });
 
     private static void Format(BinaryWriter writer, int index) => Record(writer,0x00E0,w=>{
-        w.Write((ushort)(index==16?1:0));w.Write((ushort)0);
-        w.Write((ushort)(index<15?0xFFF5:1));
-        w.Write(0u);w.Write(0u);w.Write(0u);w.Write((ushort)0x20C0);
+        var bold = index is BoldStyle or BoldCenterStyle;
+        var centered = index is CenterStyle or BoldCenterStyle or GreenCenterStyle;
+        var green = index == GreenCenterStyle;
+        w.Write((ushort)(bold ? 1 : 0));
+        w.Write((ushort)0);
+        w.Write((ushort)(index < DefaultStyle ? 0xFFF5 : 1));
+        w.Write((byte)(centered ? 2 : 0));
+        w.Write((ushort)0);
+        w.Write((byte)((bold ? 0x08 : 0) | (centered ? 0x10 : 0) | (green ? 0x40 : 0)));
+        w.Write(0u);
+        w.Write(green ? 1u << 26 : 0u); // Solid fill pattern.
+        w.Write((ushort)(green ? 0x20AA : 0x20C0)); // Light green foreground (default palette).
     });
 
     private static void StringTable(BinaryWriter workbook, List<string> strings, int total)
