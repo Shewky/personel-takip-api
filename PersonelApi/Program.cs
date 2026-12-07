@@ -50,7 +50,7 @@ if (certificate is not null)
         if (HttpMethods.IsGet(context.Request.Method) && context.Request.Path.Value is ("/" or "/panel"))
         {
             var target = new HostString(context.Request.Host.Host, port);
-            context.Response.Redirect("https://" + target.ToUriComponent() + context.Request.PathBase + context.Request.Path,
+            context.Response.Redirect("https://" + target.ToUriComponent() + context.Request.PathBase + "/" + context.Request.QueryString,
                 permanent: false);
         }
         else context.Response.StatusCode = 404;
