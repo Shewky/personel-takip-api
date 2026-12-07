@@ -24,7 +24,7 @@ BEGIN TRY
         THROW 51120, N'Tablet okutucu yetkili değil.', 1;
 
     SELECT @QrId = QrOturumId, @PersonelId = PersonelId, @Islem = IslemTuru,
-           @SonUtc = BitisUtc, @KullanilmaUtc = KullanilmaUtc
+           @SonUtc = DATEADD(SECOND, 5, OlusturmaUtc), @KullanilmaUtc = KullanilmaUtc
     FROM personel.QrOturumu WITH (UPDLOCK, HOLDLOCK)
     WHERE KodOzeti = @KodOzeti;
 

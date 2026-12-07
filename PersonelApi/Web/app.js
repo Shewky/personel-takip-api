@@ -34,6 +34,11 @@ function page(title,back){
         const mailbox=command("✉",()=>messages(false));
         mailbox.id="mailbox";nav.append(mailbox);refreshMailboxBadge();
     }
+    if(session?.role==="ADMIN"&&!session.passwordChangeRequired){
+        const clockButton=command("◷",workTargets);
+        clockButton.setAttribute("aria-label","Çalışma Saati Hedefleri");
+        nav.append(clockButton);
+    }
     if(session)nav.append(command("Oturumu kapat",signOut));
     return pageId;
 }
@@ -80,7 +85,21 @@ function login(){
         markPresence();
         if(session.passwordChangeRequired)changePassword(true);else home();
     });
-    app.append(command("Kamera ile Personel QR Okut",scanner));
+    app.append(command("Bu Tarayıcıyı Bağla",()=>browserLink()));
+    const ticket=new URLSearchParams(location.hash.slice(1)).get("pair");
+    if(ticket){
+        history.replaceState(null,"",location.pathname+location.search);
+        browserLink(ticket);
+    }
+}
+function browserLink(ticket=""){
+    page("Tarayıcıyı Bağla",login);
+    paragraph("HTA'da Bağlı Cihazlar → Yeni Ekle bölümünden tek kullanımlık kod alın.");
+    form([["Bağlama kodu","ticket","text",ticket]],"Tarayıcıyı Bağla",async data=>{
+        const model=(navigator.userAgent||"Web tarayıcısı").slice(0,150);
+        await api("/devices/link","POST",{ticket:data.ticket.trim(),platform:"web",model},"");
+        login();info("Tarayıcı bağlandı. Kullanıcı hesabınızla giriş yapabilirsiniz.");
+    });
 }
 async function signOut(){
     if(!confirm("Oturumu kapatmak istediğinizden emin misiniz?"))return;
@@ -150,9 +169,10 @@ function showQr(operation){
             const now=Date.now();
             if(now>=nextRead){const d=await api("/work-status");if(pageId!==id)return;if(!d.allowedOperations.includes(operation)){home();return;}nextRead=now+5000;}
             if(now>=expires){
+                const requestStarted=Date.now();
                 const d=await api("/qr","POST",{operation});if(pageId!==id)return;
                 drawQr(canvas,d.qr);
-                expires=new Date(d.expiresUtc).getTime();
+                expires=requestStarted+Math.max(1,Math.min(5,Number(d.validForSeconds)||5))*1000;
             }
             countdown.textContent=Math.max(0,Math.ceil((expires-Date.now())/1000))+" saniye kaldı.";
         }catch(e){if(pageId===id)info(e.message,true);}
@@ -434,8 +454,56 @@ function performancePie(holder,title,rows,metric,leaderLabel){
     }
     section.append(legend);
 }
+async function workTargets(){
+    const id=page("Çalışma Saati Hedefleri",home), values=await api("/admin/targets");
+    if(pageId!==id)return;
+    paragraph("Boş hedeflerde günlük 9, haftalık 45 saat kullanılır. Aylık hedef boşsa haftalık hedef × 52 ÷ 12 hesaplanır.");
+    const f=form([["Günlük saat","daily","number",values.daily??""],["Haftalık saat","weekly","number",values.weekly??""],
+        ["Aylık saat","monthly","number",values.monthly??""]],"Hedefleri Kaydet",async data=>{
+        const number=value=>value===""?null:Number(value);
+        await api("/admin/targets","PUT",{daily:number(data.daily),weekly:number(data.weekly),monthly:number(data.monthly)});
+        admin();info("Çalışma hedefleri kaydedildi.");
+    });
+    for(const name of ["daily","weekly","monthly"]){f.elements[name].required=false;f.elements[name].step="0.01";}
+}
+function excelMenu(selected){
+    const modal=el("dialog",undefined,"staff-menu");
+    modal.setAttribute("aria-label","Excel çalışma raporu");
+    modal.append(el("h2","Excel Çalışma Raporu"));
+    const area=el("div");
+    for(const [period,title,type] of [["day","Günlük Çalışma Raporu","date"],["week","Haftalık Çalışma Raporu","week"],["month","Aylık Çalışma Raporu","month"]]){
+        modal.append(command(title,()=>{
+            area.replaceChildren();
+            const picker=el("input");picker.type=type;picker.setAttribute("aria-label",title+" tarihi");
+            if(type==="date")picker.value=selected;
+            if(type==="month")picker.value=selected.slice(0,7);
+            if(type==="week"&&picker.type!=="week"){picker.type="date";picker.value=selected;}
+            area.append(picker,command("Excel İndir",async()=>{
+                let date=picker.value;
+                const isoWeek=/^(\d{4})-W(\d{2})$/.exec(date);
+                if(isoWeek){
+                    const jan4=new Date(Date.UTC(Number(isoWeek[1]),0,4));
+                    jan4.setUTCDate(4-(jan4.getUTCDay()+6)%7+(Number(isoWeek[2])-1)*7);
+                    date=jan4.toISOString().slice(0,10);
+                }else if(/^\d{4}-\d{2}$/.test(date))date+="-01";
+                if(!/^\d{4}-\d{2}-\d{2}$/.test(date)||!picker.validity.valid)throw new Error("Bir dönem seçin.");
+                const response=await fetch("/v1/admin/performance/export?period="+period+"&date="+date,{
+                    headers:{Authorization:"Bearer "+session.token},cache:"no-store"
+                });
+                if(!response.ok)throw new Error("Excel raporu indirilemedi.");
+                const url=URL.createObjectURL(await response.blob()), link=el("a");
+                link.href=url;link.download="Mesai-"+period+"-"+date+".xlsx";
+                document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),60000);
+                modal.close();
+            },true));
+        }));
+    }
+    modal.append(area,command("Kapat",()=>modal.close()));
+    modal.onclose=()=>modal.remove();document.body.append(modal);modal.showModal();
+}
 async function performance(date){
     const id=page("Performans Raporları",admin);
+    nav.append(command("Excel ↓",()=>excelMenu(date),true));
     const filters=el("form");app.append(filters);
     const month=input(filters,"Ay","month","month",date.slice(0,7));
     filters.onsubmit=e=>e.preventDefault();

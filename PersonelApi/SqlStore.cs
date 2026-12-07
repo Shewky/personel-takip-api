@@ -76,6 +76,8 @@ sealed partial class SqlStore(IConfiguration configuration)
                 AND OBJECT_ID(N'personel.YillikIzinHareketi', N'U') IS NOT NULL
                 AND OBJECT_ID(N'personel.Mesaj', N'U') IS NOT NULL
                 AND OBJECT_ID(N'personel.MesajAlici', N'U') IS NOT NULL
+                AND OBJECT_ID(N'personel.BagliCihaz', N'U') IS NOT NULL
+                AND OBJECT_ID(N'personel.CalismaHedefi', N'U') IS NOT NULL
                 AND COL_LENGTH(N'personel.Personel', N'Gorev') IS NOT NULL
                 THEN 1 ELSE 0 END;
             """);
@@ -124,7 +126,7 @@ sealed partial class SqlStore(IConfiguration configuration)
         await using var db = await Open(ct);
         await using var cmd = Command(db, """
             INSERT INTO personel.QrOturumu (PersonelId, IslemTuru, KodOzeti)
-            OUTPUT inserted.BitisUtc
+            OUTPUT DATEADD(SECOND, 5, inserted.OlusturmaUtc)
             SELECT PersonelId, @operation, @hash
             FROM personel.Personel WHERE PersonelId = @employee AND Aktif = 1;
             """);

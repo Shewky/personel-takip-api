@@ -27,9 +27,12 @@ builder.Services.AddRateLimiter(options =>
 
 using var certificate = LoadCertificate(builder.Configuration["certificate-thumbprint"]);
 var port = builder.Configuration.GetValue("port", certificate is null ? 5088 : 8443);
+var redirectPort = builder.Configuration.GetValue("http-port", 8080);
 if (port is < 1 or > 65535) throw new InvalidOperationException("Geçerli bir API portu girin.");
 builder.WebHost.ConfigureKestrel(options =>
 {
+    if (certificate is not null && redirectPort > 0 && redirectPort != port)
+        options.Listen(IPAddress.Any, redirectPort);
     options.AddServerHeader = false;
     options.Limits.MaxRequestBodySize = 16 * 1024;
     options.Listen(certificate is null ? IPAddress.Loopback : IPAddress.Any, port, endpoint =>
@@ -39,6 +42,20 @@ builder.WebHost.ConfigureKestrel(options =>
 });
 
 var app = builder.Build();
+if (certificate is not null)
+{
+    app.Use(async (context, next) =>
+    {
+        if (context.Request.IsHttps) { await next(); return; }
+        if (HttpMethods.IsGet(context.Request.Method) && context.Request.Path.Value is ("/" or "/panel"))
+        {
+            var target = new HostString(context.Request.Host.Host, port);
+            context.Response.Redirect("https://" + target.ToUriComponent() + context.Request.PathBase + context.Request.Path,
+                permanent: false);
+        }
+        else context.Response.StatusCode = 404;
+    });
+}
 app.Use(async (context, next) =>
 {
     context.Response.Headers.CacheControl = "no-store";
@@ -78,13 +95,16 @@ app.MapGet("/health", async (SqlStore store, CancellationToken ct) =>
 
 var v1 = app.MapGroup("/v1");
 Messaging.Map(v1);
-v1.MapPost("/login", async (LoginRequest input, SqlStore store, SessionStore sessions, CancellationToken ct) =>
+DeviceAndTargets.Map(v1);
+v1.MapPost("/login", async (HttpContext context, LoginRequest input, SqlStore store, SessionStore sessions, CancellationToken ct) =>
 {
     var name = Input.Required(input.Username, 80, "Kullanıcı adı");
     var password = Input.Required(input.Password, 150, "Parola", trim: false);
     var user = await store.User(name, ct);
     var valid = Credentials.Verify(password, user?.PasswordHash);
     if (user is null || !valid || !user.Active) throw new ApiFailure(401, "Kullanıcı adı veya parola hatalı.");
+    if (!await store.IsLinkedDevice(DeviceAndTargets.DeviceSecret(context), ct))
+        throw new ApiFailure(428, "Bu cihaz bağlı değil. HTA içinden Bağlı Cihazlar → Yeni Ekle işlemini kullanın.");
     var session = sessions.Create(user);
     return Results.Ok(new { token = session.Token, expiresUtc = session.Expiry, user.Role,
         user.EmployeeId, passwordChangeRequired = user.MustChange,
@@ -138,7 +158,7 @@ v1.MapPost("/qr", async (HttpContext context, QrRequest input, SqlStore store, S
         throw new ApiFailure(400, "İşlem türü geçersiz.");
     var token = Credentials.NewToken();
     var end = await store.IssueQr(employeeId, operation, Credentials.Digest(token), ct);
-    return Results.Ok(new { qr = "PT1:" + token, expiresUtc = end, validForSeconds = 60 });
+    return Results.Ok(new { qr = "PT1:" + token, expiresUtc = end, validForSeconds = 5 });
 });
 
 v1.MapPost("/scan", async (HttpContext context, ScanRequest input, SqlStore store, CancellationToken ct) =>
