@@ -54,3 +54,9 @@ GitHub Actions üzerinden Android APK ve yeni Personel API paketini derleyin. Me
 4. iPhone veya iPad ile aynı işletme ağına bağlanın. Telefonun Kamera uygulamasında web bağlama QR kodunu okutup çıkan bağlantıyı açın. Safari, tek kullanımlık kodu işler ve giriş ekranını gösterir. Kodu web paneline elle de girebilirsiniz.
 
 Web panelinde mesai ve mola QR kodu üretilebilir. Personel QR işlemlerini Android tablet okutucusu, HTA veya web panelindeki klavye tipi fiziksel okuyucu ile kaydedebilirsiniz. Android bağlantısı HTTPS 8443 üzerinden çalışır.
+
+## Android APK indirme
+
+1. GitHub Actions üzerinden edinilen imzalı APK’yı ana bilgisayarda **C:\Program Files\PersonelTakip\Apk\PersonelTakip.apk** olarak kaydedin. Bu klasör, Windows hizmeti kurulduğunda veya güncellendiğinde hazırlanır.
+2. Android telefonu işletmenin ağına bağlayın. **HTA → Ayarlar → API Ayarları → Android için apk kurulumu** ekranından QR kodunu okutun veya **http://IP-ADRESİ:8080/apk** adresini açın.
+3. APK’yı yükledikten sonra **Bağlı Cihazlar → Yeni Ekle** ekranındaki Android kurulum QR koduyla cihazı bağlayın. APK içindeki GitHub güncelleme akışı devam eder.

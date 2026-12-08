@@ -13,6 +13,15 @@ static class WebPanel
     public static void Map(WebApplication app)
     {
         app.MapGet("/", (HttpContext context) => Serve(context, "index.html"));
+        var apk = Path.GetFullPath(Path.Combine(app.Environment.ContentRootPath, "..", "Apk", "PersonelTakip.apk"));
+        app.MapMethods("/apk", [HttpMethods.Get, HttpMethods.Head], (HttpContext context) =>
+        {
+            if (!File.Exists(apk))
+                return Results.Text("Android APK dosyası henüz yüklenmedi.", statusCode: StatusCodes.Status404NotFound);
+            context.Response.Headers["X-Content-Type-Options"] = "nosniff";
+            return Results.File(apk, "application/vnd.android.package-archive", "PersonelTakip.apk",
+                enableRangeProcessing: true);
+        });
         app.MapGet("/panel", (HttpContext context) => Results.Redirect(context.Request.PathBase + "/" + context.Request.QueryString));
         app.MapGet("/panel-assets/{asset}", (HttpContext context, string asset) =>
             asset == "index.html" ? Results.NotFound() : Serve(context, asset));
