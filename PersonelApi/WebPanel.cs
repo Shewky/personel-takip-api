@@ -7,8 +7,7 @@ static class WebPanel
         ["index.html"] = "text/html; charset=utf-8",
         ["app.js"] = "text/javascript; charset=utf-8",
         ["style.css"] = "text/css; charset=utf-8",
-        ["qrcode.js"] = "text/javascript; charset=utf-8",
-        ["zxing.js"] = "text/javascript; charset=utf-8"
+        ["qrcode.js"] = "text/javascript; charset=utf-8"
     };
 
     public static void Map(WebApplication app)
@@ -29,7 +28,7 @@ static class WebPanel
             "connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
         context.Response.Headers["X-Content-Type-Options"] = "nosniff";
         context.Response.Headers["Referrer-Policy"] = "no-referrer";
-        context.Response.Headers["Permissions-Policy"] = "camera=(self), microphone=(), geolocation=()";
+        context.Response.Headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()";
         return Results.Stream(content, contentType);
     }
 }

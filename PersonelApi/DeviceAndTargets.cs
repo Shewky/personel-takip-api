@@ -2,10 +2,14 @@ using System.Data;
 
 static class DeviceAndTargets
 {
-    private const string DeviceCookie = "__Host-personel-device";
+    private const string SecureDeviceCookie = "__Host-personel-device";
+    private const string HttpDeviceCookie = "personel-web-device";
+
+    private static string DeviceCookie(HttpContext context) =>
+        context.Request.IsHttps ? SecureDeviceCookie : HttpDeviceCookie;
     public static string DeviceSecret(HttpContext context) =>
-        context.Request.Headers.TryGetValue("X-Personel-Device", out var header) ? header.ToString() :
-            context.Request.Cookies[DeviceCookie] ?? "";
+        context.Request.IsHttps && context.Request.Headers.TryGetValue("X-Personel-Device", out var header) ? header.ToString() :
+            context.Request.Cookies[DeviceCookie(context)] ?? "";
 
     public static void Map(RouteGroupBuilder api)
     {
@@ -14,15 +18,15 @@ static class DeviceAndTargets
 
         api.MapPost("/devices/link", async (HttpContext context, LinkDevice input, SqlStore store, CancellationToken ct) =>
         {
-            if (!context.Request.IsHttps) throw new ApiFailure(400, "Cihaz bağlamak için HTTPS kullanın.");
+            if (!context.Request.IsHttps && input.Platform == "android") throw new ApiFailure(400, "Android cihazı bağlamak için HTTPS kullanın.");
             if (!Credentials.IsToken(input.Ticket ?? "") || input.Platform is not ("android" or "web"))
                 throw new ApiFailure(400, "Bağlama kodunu ve cihaz türünü kontrol edin.");
             var model = Input.Required(input.Model, 150, "Cihaz bilgisi");
             var secret = Credentials.NewToken();
             await store.LinkDevice(Credentials.Digest(input.Ticket!), Credentials.Digest(secret), input.Platform, model, DeviceSecret(context), ct);
             if (input.Platform == "android") return Results.Ok(new { deviceSecret = secret });
-            context.Response.Cookies.Append(DeviceCookie, secret, new CookieOptions {
-                Path = "/", HttpOnly = true, Secure = true, SameSite = SameSiteMode.Strict, MaxAge = TimeSpan.FromDays(365)
+            context.Response.Cookies.Append(DeviceCookie(context), secret, new CookieOptions {
+                Path = "/", HttpOnly = true, Secure = context.Request.IsHttps, SameSite = SameSiteMode.Strict, MaxAge = TimeSpan.FromDays(365)
             });
             return Results.Ok(new { linked = true });
         }).RequireRateLimiting("login");

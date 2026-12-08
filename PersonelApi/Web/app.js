@@ -1,6 +1,6 @@
 "use strict";
 const app = document.getElementById("content"), nav = document.getElementById("nav"), banner = document.getElementById("message");
-let session = null, pageId = 0, timer = 0, camera = null;
+let session = null, pageId = 0, timer = 0;
 const fmt = new Intl.DateTimeFormat("tr-TR",{timeZone:"Europe/Istanbul",dateStyle:"short",timeStyle:"short"});
 const clock = new Intl.DateTimeFormat("tr-TR",{timeZone:"Europe/Istanbul",hour:"2-digit",minute:"2-digit"});
 const dateFmt = new Intl.DateTimeFormat("en-CA",{timeZone:"Europe/Istanbul",year:"numeric",month:"2-digit",day:"2-digit"});
@@ -27,7 +27,7 @@ async function markPresence(){
 setInterval(markPresence,15000);
 document.addEventListener("visibilitychange",markPresence);
 function page(title,back){
-    pageId++; clearTimeout(timer); if(camera){camera.reset();camera=null;}
+    pageId++; clearTimeout(timer);
     app.replaceChildren(el("h1",title)); nav.replaceChildren(); info();
     if(back)nav.append(command("Geri",back));
     if(session&&!session.passwordChangeRequired){
@@ -93,7 +93,7 @@ function login(){
     const ticket=new URLSearchParams(location.hash.slice(1)).get("pair");
     if(ticket){
         history.replaceState(null,"",location.pathname+location.search);
-        browserLink(ticket);
+        browserLink(/^[A-Za-z0-9_-]{43}$/.test(ticket)?ticket:"");
     }
 }
 function offerBrowserRelink(message){
@@ -105,49 +105,14 @@ function offerBrowserRelink(message){
     modal.onclose=()=>modal.remove();document.body.append(modal);modal.showModal();
 }
 function browserLink(ticket=""){
-    const id=page("Tarayıcıyı Bağla",login);
-    paragraph("HTA'da Bağlı Cihazlar → Yeni Ekle bölümünden tek kullanımlık kod alın.");
+    page("Tarayıcıyı Bağla",login);
+    paragraph("HTA'da Bağlı Cihazlar → Yeni Ekle bölümündeki web QR kodunu telefonun Kamera uygulamasıyla okutun veya bağlama kodunu aşağıya yazın.");
     const f=form([["Bağlama kodu","ticket","text",ticket]],"Tarayıcıyı Bağla",async data=>{
         const model=(navigator.userAgent||"Web tarayıcısı").slice(0,150);
         await api("/devices/link","POST",{ticket:data.ticket.trim(),platform:"web",model},"");
         login();info("Tarayıcı bağlandı. Kullanıcı hesabınızla giriş yapabilirsiniz.");
     });
-    const field=f.elements.ticket, wrap=el("div",undefined,"password"), video=el("video");
-    video.hidden=true;video.muted=true;video.setAttribute("playsinline","");
-    field.insertAdjacentElement("beforebegin",wrap);
-    const scan=command("📷",async()=>{
-        if(!navigator.mediaDevices?.getUserMedia||!window.ZXing)throw new Error("Kamera için güvenilen HTTPS ve kamera izni gerekir.");
-        if(camera){camera.reset();camera=null;video.hidden=true;return;}
-        const reader=new ZXing.BrowserQRCodeReader();camera=reader;video.hidden=false;
-        try{
-            await reader.decodeFromConstraints({video:{facingMode:"environment"},audio:false},video,result=>{
-                if(!result||camera!==reader||pageId!==id)return;
-                const code=pairingQrCode(result.getText());
-                if(!code){info("HTA'daki cihaz bağlama QR kodunu okutun.",true);return;}
-                camera=null;reader.reset();video.hidden=true;
-                field.value=code;
-                info("Bağlama kodu okundu.");field.focus();
-            });
-            if(pageId!==id)reader.reset();
-        }catch(error){
-            reader.reset();if(camera===reader)camera=null;video.hidden=true;throw error;
-        }
-    });
-    scan.setAttribute("aria-label","Bağlama kodunu kamerayla okut");
-    wrap.append(field,scan);f.insertBefore(video,f.lastElementChild);
-}
-function pairingQrCode(raw){
-    const value=raw.trim();
-    if(/^[A-Za-z0-9_-]{43}$/.test(value))return value;
-    const pieces=value.split("|");
-    if(pieces.length===4&&pieces[0]==="PTSET2"&&/^[A-Za-z0-9_-]{43}$/.test(pieces[3])){
-        try{if(new URL(pieces[1]).origin===location.origin)return pieces[3];}catch{}
-    }
-    try{
-        const url=new URL(value),ticket=new URLSearchParams(url.hash.slice(1)).get("pair");
-        if(url.origin===location.origin&&ticket&&/^[A-Za-z0-9_-]{43}$/.test(ticket))return ticket;
-    }catch{}
-    return null;
+    if(ticket)f.requestSubmit();
 }
 async function signOut(){
     if(!confirm("Oturumu kapatmak istediğinizden emin misiniz?"))return;
@@ -231,34 +196,13 @@ function showQr(operation){
 function scanner(){
     const id=page("Personel QR okut",session?home:login);
     const f=el("form"), key=input(f,"Okutucu eşleştirme anahtarı","device","password",sessionStorage.getItem("personelDevice")||"");
-    const video=el("video");video.setAttribute("playsinline","");video.muted=true;app.append(f,video);
+    app.append(f);
     async function submit(qr){
         const device=key.value.trim();
         if(!device)throw new Error("Okutucu anahtarını girin.");
         sessionStorage.setItem("personelDevice",device);
         const res=await api("/scan","POST",{qr},device);        if(pageId===id)info(ops[res.operation]+" kaydedildi · "+res.employee);
     }
-    async function scanFront(onResult,requireFront=false){
-        if(!navigator.mediaDevices?.getUserMedia || !window.ZXing)throw new Error("Kamera için güvenilen HTTPS bağlantısı ve kamera izni gerekir.");
-        if(camera)camera.reset();const reader=new ZXing.BrowserQRCodeReader();camera=reader;
-        let consumed=false;
-        try{await reader.decodeFromConstraints({video:{facingMode:requireFront?{exact:"user"}:"user"},audio:false},video,result=>{
-            if(!result || consumed || pageId!==id)return;consumed=true;reader.reset();camera=null;
-            Promise.resolve().then(()=>onResult(result.getText())).catch(err=>{if(pageId===id)info(err.message,true);});
-        });if(pageId!==id)reader.reset();}
-        catch(error){reader.reset();if(camera===reader)camera=null;throw error;}
-    }
-    f.append(command("Tablet Anahtarı QR Kodunu Okut",()=>scanFront(value=>{
-        const match=/^PTDEV1:([A-Za-z0-9_-]{43})$/.exec(value);
-        if(!match || match[0]!==value)throw new Error("Yöneticinin oluşturduğu tablet anahtarı QR kodunu okutun.");
-        sessionStorage.setItem("personelDevice",match[1]);
-        key.value=match[1];
-        info("Tablet anahtarı bu tarayıcı oturumu için kaydedildi.");
-    },true)));
-    f.append(command("Ön Kamerayı Aç",()=>{
-        if(!key.value.trim())throw new Error("Okutucu anahtarını girin.");
-        return scanFront(submit);
-    },true));
     const code=input(f,"Barkod okuyucu veya QR metni","qr");code.required=false;
     const b=el("button","Kodu Kaydet");b.type="submit";f.append(b);
     f.onsubmit=async event=>{event.preventDefault();try{await submit(code.value.trim());code.value="";}catch(e){info(e.message,true);}};

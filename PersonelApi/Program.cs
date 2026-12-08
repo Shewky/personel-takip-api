@@ -27,12 +27,13 @@ builder.Services.AddRateLimiter(options =>
 
 using var certificate = LoadCertificate(builder.Configuration["certificate-thumbprint"]);
 var port = builder.Configuration.GetValue("port", certificate is null ? 5088 : 8443);
-var redirectPort = builder.Configuration.GetValue("http-port", 8080);
+var webPort = builder.Configuration.GetValue("http-port", 8080);
+var httpPanelEnabled = certificate is not null && webPort > 0 && webPort != port;
 if (port is < 1 or > 65535) throw new InvalidOperationException("Geçerli bir API portu girin.");
 builder.WebHost.ConfigureKestrel(options =>
 {
-    if (certificate is not null && redirectPort > 0 && redirectPort != port)
-        options.Listen(IPAddress.Any, redirectPort);
+    if (httpPanelEnabled)
+        options.Listen(IPAddress.Any, webPort);
     options.AddServerHeader = false;
     options.Limits.MaxRequestBodySize = 16 * 1024;
     options.Listen(certificate is null ? IPAddress.Loopback : IPAddress.Any, port, endpoint =>
@@ -42,18 +43,19 @@ builder.WebHost.ConfigureKestrel(options =>
 });
 
 var app = builder.Build();
-if (certificate is not null)
+if (httpPanelEnabled)
 {
     app.Use(async (context, next) =>
     {
-        if (context.Request.IsHttps) { await next(); return; }
-        if (HttpMethods.IsGet(context.Request.Method) && context.Request.Path.Value is ("/" or "/panel"))
+        if (context.Request.IsHttps && HttpMethods.IsGet(context.Request.Method) &&
+            context.Request.Path.Value is ("/" or "/panel"))
         {
-            var target = new HostString(context.Request.Host.Host, port);
-            context.Response.Redirect("https://" + target.ToUriComponent() + context.Request.PathBase + "/" + context.Request.QueryString,
-                permanent: false);
+            var target = new HostString(context.Request.Host.Host, webPort);
+            context.Response.Headers.CacheControl = "no-store";
+            context.Response.Redirect("http://" + target.ToUriComponent() + context.Request.PathBase + "/" + context.Request.QueryString);
+            return;
         }
-        else context.Response.StatusCode = 404;
+        await next();
     });
 }
 app.Use(async (context, next) =>
